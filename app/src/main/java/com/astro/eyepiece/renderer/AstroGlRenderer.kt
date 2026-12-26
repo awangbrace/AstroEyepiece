@@ -3,6 +3,7 @@ package com.astro.eyepiece.renderer
 import android.graphics.Bitmap
 import android.opengl.GLES30
 import android.opengl.GLSurfaceView
+import androidx.core.graphics.createBitmap
 import com.astro.eyepiece.isp.AstroIspBridge
 import com.astro.eyepiece.isp.MtfStretchParams
 import java.nio.ByteBuffer
@@ -276,7 +277,7 @@ class AstroGlRenderer(
             raw.put(topRow)
         }
         raw.rewind()
-        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+        return createBitmap(w, h).apply {
             copyPixelsFromBuffer(raw)
         }
     }

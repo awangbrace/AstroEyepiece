@@ -1,6 +1,7 @@
 package com.astro.eyepiece.camera
 
 import android.content.Context
+import androidx.core.content.edit
 import com.astro.eyepiece.isp.MtfStretchParams
 
 enum class AstroScenePreset(val key: String, val label: String) {
@@ -47,7 +48,7 @@ class AstroPresetStore(context: Context) {
     }
 
     fun saveLastActiveScene(scene: AstroScenePreset) {
-        prefs.edit().putString(KEY_LAST_SCENE, scene.key).apply()
+        prefs.edit { putString(KEY_LAST_SCENE, scene.key) }
     }
 
     fun loadPreset(scene: AstroScenePreset): ScenePresetConfig {
@@ -81,31 +82,31 @@ class AstroPresetStore(context: Context) {
 
     fun savePreset(config: ScenePresetConfig) {
         val p = "${config.scene.key}_"
-        prefs.edit()
-            .putBoolean("${p}saved", true)
-            .putBoolean("${p}yuyv", config.useYuyvFormat)
-            .putBoolean("${p}autoExp", config.autoExposure)
-            .putFloat("${p}exp", config.exposurePercent)
-            .putFloat("${p}gain", config.gainPercent)
-            .putFloat("${p}gamma", config.gammaPercent)
-            .putFloat("${p}bright", config.brightnessPercent)
-            .putFloat("${p}contrast", config.contrastPercent)
-            .putFloat("${p}sharp", config.sharpnessPercent)
-            .putBoolean("${p}awb", config.autoWhiteBalance)
-            .putBoolean("${p}stretch", config.stretchEnabled)
-            .putFloat("${p}mtfB", config.mtf.blackPoint)
-            .putFloat("${p}mtfM", config.mtf.midtones)
-            .putFloat("${p}mtfW", config.mtf.whitePoint)
-            .putInt("${p}limitMode", config.limitMode.ordinal)
-            .putInt("${p}frameLimit", config.frameLimit)
-            .putInt("${p}secLimit", config.durationSecLimit)
-            .putString(KEY_LAST_SCENE, config.scene.key)
-            .apply()
+        prefs.edit {
+            putBoolean("${p}saved", true)
+            putBoolean("${p}yuyv", config.useYuyvFormat)
+            putBoolean("${p}autoExp", config.autoExposure)
+            putFloat("${p}exp", config.exposurePercent)
+            putFloat("${p}gain", config.gainPercent)
+            putFloat("${p}gamma", config.gammaPercent)
+            putFloat("${p}bright", config.brightnessPercent)
+            putFloat("${p}contrast", config.contrastPercent)
+            putFloat("${p}sharp", config.sharpnessPercent)
+            putBoolean("${p}awb", config.autoWhiteBalance)
+            putBoolean("${p}stretch", config.stretchEnabled)
+            putFloat("${p}mtfB", config.mtf.blackPoint)
+            putFloat("${p}mtfM", config.mtf.midtones)
+            putFloat("${p}mtfW", config.mtf.whitePoint)
+            putInt("${p}limitMode", config.limitMode.ordinal)
+            putInt("${p}frameLimit", config.frameLimit)
+            putInt("${p}secLimit", config.durationSecLimit)
+            putString(KEY_LAST_SCENE, config.scene.key)
+        }
     }
 
     fun resetPreset(scene: AstroScenePreset): ScenePresetConfig {
         val p = "${scene.key}_"
-        prefs.edit().remove("${p}saved").apply()
+        prefs.edit { remove("${p}saved") }
         return defaultPreset(scene)
     }
 
