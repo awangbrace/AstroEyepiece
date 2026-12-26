@@ -51,6 +51,8 @@ class AstroGlRenderer(
     @Volatile
     private var viewportHeight = 1
     private var nv21Allocated = false
+    @Volatile
+    private var stackUploaded = false
     private val hasNewNv21 = AtomicBoolean(false)
     private val hasNewStack = AtomicBoolean(false)
     private val pendingSnapshotCallback = AtomicReference<((Bitmap?) -> Unit)?>(null)
@@ -134,6 +136,11 @@ class AstroGlRenderer(
         hasNewNv21.set(false)
     }
 
+    fun clearStackFrame() {
+        stackUploaded = false
+        hasNewStack.set(false)
+    }
+
     fun notifyStackUpdated() {
         hasNewStack.set(true)
     }
@@ -154,6 +161,7 @@ class AstroGlRenderer(
                 hasNewNv21.set(true)
             }
         }
+        stackUploaded = false
         ispBridge.resetGlTextureState()
         if (displayState.inputMode == 1) {
             hasNewStack.set(true)
@@ -183,7 +191,7 @@ class AstroGlRenderer(
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
         val state = displayState
 
-        if (state.inputMode == 2 && hasNewNv21.compareAndSet(true, false)) {
+        if (hasNewNv21.compareAndSet(true, false)) {
             synchronized(frameLock) {
                 val yBuf = pendingY
                 val uvBuf = pendingUv
@@ -194,14 +202,19 @@ class AstroGlRenderer(
                     nv21Allocated = true
                 }
             }
-        } else if (state.inputMode == 1 && hasNewStack.compareAndSet(true, false)) {
-            if (!ispBridge.isClosed) {
-                ispBridge.uploadStackToGlTexture(stackTexId)
+        }
+        if (state.inputMode == 1 && hasNewStack.compareAndSet(true, false)) {
+            if (!ispBridge.isClosed && ispBridge.uploadStackToGlTexture(stackTexId)) {
+                stackUploaded = true
             }
         }
 
+        // If Live Stacking is enabled but the first aligned frame hasn't arrived yet,
+        // fall back to live NV21 preview instead of sampling an empty/stale stack texture.
+        val effectiveInputMode = if (state.inputMode == 1 && !stackUploaded) 2 else state.inputMode
+
         // Do not sample unallocated YUV textures (Y=0, U=0, V=0 renders solid green)
-        if (state.inputMode == 2 && !nv21Allocated) {
+        if (effectiveInputMode == 2 && !nv21Allocated) {
             pendingSnapshotCallback.getAndSet(null)?.invoke(null)
             return
         }
@@ -209,14 +222,14 @@ class AstroGlRenderer(
         GLES30.glUseProgram(programId)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, if (state.inputMode == 1) stackTexId else yTexId)
+        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, if (effectiveInputMode == 1) stackTexId else yTexId)
         GLES30.glUniform1i(uTextureLoc, 0)
 
         GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
         GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, uvTexId)
         GLES30.glUniform1i(uUvTextureLoc, 1)
 
-        GLES30.glUniform1i(uInputModeLoc, state.inputMode)
+        GLES30.glUniform1i(uInputModeLoc, effectiveInputMode)
         GLES30.glUniform2f(uImageSizeLoc, frameWidth.toFloat(), frameHeight.toFloat())
         GLES30.glUniform2f(uViewportSizeLoc, viewportWidth.toFloat(), viewportHeight.toFloat())
         val (scaleX, scaleY) = getAspectScale(state)

@@ -113,15 +113,15 @@ class AstroIspBridge : Closeable {
         }
     }
 
-    fun clearCalibrationStaging() {
-        withNativeHandle(Unit) { h ->
-            nativeClearCalibrationStaging(h)
-        }
-    }
-
     fun clearCalibration() {
         withNativeHandle(Unit) { h ->
             nativeClearCalibration(h)
+        }
+    }
+
+    fun clearCalibrationStaging(clearDark: Boolean = false, clearFlat: Boolean = false) {
+        withNativeHandle(Unit) { h ->
+            nativeClearCalibrationStaging(h, clearDark, clearFlat)
         }
     }
 
@@ -291,6 +291,7 @@ class AstroIspBridge : Closeable {
         roiSize: Int,
         nightVision: Boolean
     ): FocusRoiResult? {
+        if (roiSize < 8) return null
         val argb = IntArray(roiSize * roiSize)
         val metrics = FloatArray(4)
         if (!nativeAnalyzeFocusRoiNv21(nv21, width, height, centerX, centerY, roiSize, nightVision, argb, metrics)) {
@@ -312,6 +313,7 @@ class AstroIspBridge : Closeable {
         roiSize: Int,
         nightVision: Boolean
     ): FocusRoiResult? {
+        if (roiSize < 8) return null
         val argb = IntArray(roiSize * roiSize)
         val metrics = FloatArray(4)
         return withNativeHandle(null) { h ->
@@ -354,8 +356,8 @@ class AstroIspBridge : Closeable {
     private external fun nativeFinalizeMasterDark(handle: Long): Boolean
     private external fun nativeAddFlatFrameYuyv(handle: Long, yuyvBuffer: ByteBuffer, width: Int, height: Int): Int
     private external fun nativeFinalizeMasterFlat(handle: Long): Boolean
-    private external fun nativeClearCalibrationStaging(handle: Long)
     private external fun nativeClearCalibration(handle: Long)
+    private external fun nativeClearCalibrationStaging(handle: Long, clearDark: Boolean, clearFlat: Boolean)
     private external fun nativeProcessFrameYuyv(
         handle: Long, yuyvBuffer: ByteBuffer, width: Int, height: Int, outStats: FloatArray
     ): Boolean

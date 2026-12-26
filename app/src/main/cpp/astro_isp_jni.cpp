@@ -29,10 +29,16 @@ struct NativeIspSession {
 
     // Reusable RGBA float scratch buffer for fast OpenGL ES 3.0 texture upload
     std::vector<float> glRgbaScratch;
+    int lastGlTexW = 0;
+    int lastGlTexH = 0;
 };
 
 inline NativeIspSession* fromHandle(jlong handle) {
     return reinterpret_cast<NativeIspSession*>(handle);
+}
+
+inline bool validFrameDims(jint width, jint height) {
+    return width > 0 && height > 0 && width <= 8192 && height <= 8192;
 }
 
 // Fast BT.601 Full-Range YUYV (4:2:2) -> ImageF32 [0.0, 1.0] conversion
@@ -306,7 +312,7 @@ JNIEXPORT jint JNICALL
 Java_com_astro_eyepiece_isp_AstroIspBridge_nativeAddDarkFrameYuyv(
     JNIEnv* env, jobject, jlong handle, jobject yuyvBuffer, jint width, jint height) {
     auto* session = fromHandle(handle);
-    if (!session || !yuyvBuffer || width <= 0 || height <= 0) return 0;
+    if (!session || !yuyvBuffer || !validFrameDims(width, height)) return 0;
 
     auto* ptr = static_cast<const uint8_t*>(env->GetDirectBufferAddress(yuyvBuffer));
     const jlong capacity = env->GetDirectBufferCapacity(yuyvBuffer);
@@ -317,6 +323,9 @@ Java_com_astro_eyepiece_isp_AstroIspBridge_nativeAddDarkFrameYuyv(
 
     auto img = yuyvToImageF32(ptr, width, height);
     std::lock_guard<std::mutex> lock(session->mutex);
+    if (!session->darkStaging.empty() && (session->darkStaging[0].width != img.width || session->darkStaging[0].height != img.height)) {
+        session->darkStaging.clear();
+    }
     session->darkStaging.push_back(std::move(img));
     return static_cast<jint>(session->darkStaging.size());
 }
@@ -339,7 +348,7 @@ JNIEXPORT jint JNICALL
 Java_com_astro_eyepiece_isp_AstroIspBridge_nativeAddFlatFrameYuyv(
     JNIEnv* env, jobject, jlong handle, jobject yuyvBuffer, jint width, jint height) {
     auto* session = fromHandle(handle);
-    if (!session || !yuyvBuffer || width <= 0 || height <= 0) return 0;
+    if (!session || !yuyvBuffer || !validFrameDims(width, height)) return 0;
 
     auto* ptr = static_cast<const uint8_t*>(env->GetDirectBufferAddress(yuyvBuffer));
     const jlong capacity = env->GetDirectBufferCapacity(yuyvBuffer);
@@ -350,6 +359,9 @@ Java_com_astro_eyepiece_isp_AstroIspBridge_nativeAddFlatFrameYuyv(
 
     auto img = yuyvToImageF32(ptr, width, height);
     std::lock_guard<std::mutex> lock(session->mutex);
+    if (!session->flatStaging.empty() && (session->flatStaging[0].width != img.width || session->flatStaging[0].height != img.height)) {
+        session->flatStaging.clear();
+    }
     session->flatStaging.push_back(std::move(img));
     return static_cast<jint>(session->flatStaging.size());
 }
@@ -370,17 +382,6 @@ Java_com_astro_eyepiece_isp_AstroIspBridge_nativeFinalizeMasterFlat(JNIEnv*, job
 }
 
 JNIEXPORT void JNICALL
-Java_com_astro_eyepiece_isp_AstroIspBridge_nativeClearCalibrationStaging(JNIEnv*, jobject, jlong handle) {
-    auto* session = fromHandle(handle);
-    if (!session) return;
-    std::lock_guard<std::mutex> lock(session->mutex);
-    session->darkStaging.clear();
-    session->darkStaging.shrink_to_fit();
-    session->flatStaging.clear();
-    session->flatStaging.shrink_to_fit();
-}
-
-JNIEXPORT void JNICALL
 Java_com_astro_eyepiece_isp_AstroIspBridge_nativeClearCalibration(JNIEnv*, jobject, jlong handle) {
     auto* session = fromHandle(handle);
     if (!session) return;
@@ -392,12 +393,22 @@ Java_com_astro_eyepiece_isp_AstroIspBridge_nativeClearCalibration(JNIEnv*, jobje
     session->stacker.calibration().clearFlat();
 }
 
+JNIEXPORT void JNICALL
+Java_com_astro_eyepiece_isp_AstroIspBridge_nativeClearCalibrationStaging(
+    JNIEnv*, jobject, jlong handle, jboolean clearDark, jboolean clearFlat) {
+    auto* session = fromHandle(handle);
+    if (!session) return;
+    std::lock_guard<std::mutex> lock(session->mutex);
+    if (clearDark == JNI_TRUE) session->darkStaging.clear();
+    if (clearFlat == JNI_TRUE) session->flatStaging.clear();
+}
+
 JNIEXPORT jboolean JNICALL
 Java_com_astro_eyepiece_isp_AstroIspBridge_nativeProcessFrameYuyv(
     JNIEnv* env, jobject, jlong handle,
     jobject yuyvBuffer, jint width, jint height, jfloatArray outStats) {
     auto* session = fromHandle(handle);
-    if (!session || !yuyvBuffer || width <= 0 || height <= 0) return JNI_FALSE;
+    if (!session || !yuyvBuffer || !validFrameDims(width, height)) return JNI_FALSE;
 
     auto* ptr = static_cast<const uint8_t*>(env->GetDirectBufferAddress(yuyvBuffer));
     const jlong capacity = env->GetDirectBufferCapacity(yuyvBuffer);
@@ -412,7 +423,7 @@ Java_com_astro_eyepiece_isp_AstroIspBridge_nativeProcessFrameYuyv(
     astro::StackStats st;
     {
         std::lock_guard<std::mutex> lock(session->mutex);
-        accepted = session->stacker.processFrame(frame);
+        accepted = session->stacker.processFrame(std::move(frame));
         st = session->stacker.stats();
     }
 
@@ -475,11 +486,16 @@ Java_com_astro_eyepiece_isp_AstroIspBridge_nativeUploadStackToGlTexture(
         dst[p * 4 + 3] = 1.0f;
     }
 
+    const bool needAlloc = (allocateStorage == JNI_TRUE) ||
+                           (w != session->lastGlTexW) ||
+                           (h != session->lastGlTexH);
     glBindTexture(GL_TEXTURE_2D, static_cast<GLuint>(textureId));
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    if (allocateStorage == JNI_TRUE) {
+    if (needAlloc) {
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0,
                      GL_RGBA, GL_FLOAT, session->glRgbaScratch.data());
+        session->lastGlTexW = w;
+        session->lastGlTexH = h;
     } else {
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h,
                         GL_RGBA, GL_FLOAT, session->glRgbaScratch.data());
@@ -492,14 +508,17 @@ JNIEXPORT jint JNICALL
 Java_com_astro_eyepiece_isp_AstroIspBridge_nativeAddDarkFrameNv21(
     JNIEnv* env, jobject, jlong handle, jbyteArray nv21Array, jint width, jint height) {
     auto* session = fromHandle(handle);
-    if (!session || !nv21Array || width <= 0 || height <= 0) return 0;
+    if (!session || !nv21Array || !validFrameDims(width, height)) return 0;
     const jlong len = env->GetArrayLength(nv21Array);
-    if (len < (static_cast<jlong>(width) * height * 3) / 2) return 0;
+    if (len < static_cast<jlong>(width) * height * 3 / 2) return 0;
     auto* ptr = reinterpret_cast<uint8_t*>(env->GetByteArrayElements(nv21Array, nullptr));
     if (!ptr) return 0;
     auto img = nv21ToImageF32(ptr, width, height);
     env->ReleaseByteArrayElements(nv21Array, reinterpret_cast<jbyte*>(ptr), JNI_ABORT);
     std::lock_guard<std::mutex> lock(session->mutex);
+    if (!session->darkStaging.empty() && (session->darkStaging[0].width != img.width || session->darkStaging[0].height != img.height)) {
+        session->darkStaging.clear();
+    }
     session->darkStaging.push_back(std::move(img));
     return static_cast<jint>(session->darkStaging.size());
 }
@@ -508,14 +527,17 @@ JNIEXPORT jint JNICALL
 Java_com_astro_eyepiece_isp_AstroIspBridge_nativeAddFlatFrameNv21(
     JNIEnv* env, jobject, jlong handle, jbyteArray nv21Array, jint width, jint height) {
     auto* session = fromHandle(handle);
-    if (!session || !nv21Array || width <= 0 || height <= 0) return 0;
+    if (!session || !nv21Array || !validFrameDims(width, height)) return 0;
     const jlong len = env->GetArrayLength(nv21Array);
-    if (len < (static_cast<jlong>(width) * height * 3) / 2) return 0;
+    if (len < static_cast<jlong>(width) * height * 3 / 2) return 0;
     auto* ptr = reinterpret_cast<uint8_t*>(env->GetByteArrayElements(nv21Array, nullptr));
     if (!ptr) return 0;
     auto img = nv21ToImageF32(ptr, width, height);
     env->ReleaseByteArrayElements(nv21Array, reinterpret_cast<jbyte*>(ptr), JNI_ABORT);
     std::lock_guard<std::mutex> lock(session->mutex);
+    if (!session->flatStaging.empty() && (session->flatStaging[0].width != img.width || session->flatStaging[0].height != img.height)) {
+        session->flatStaging.clear();
+    }
     session->flatStaging.push_back(std::move(img));
     return static_cast<jint>(session->flatStaging.size());
 }
@@ -525,9 +547,9 @@ Java_com_astro_eyepiece_isp_AstroIspBridge_nativeProcessFrameNv21(
     JNIEnv* env, jobject, jlong handle,
     jbyteArray nv21Array, jint width, jint height, jfloatArray outStats) {
     auto* session = fromHandle(handle);
-    if (!session || !nv21Array || width <= 0 || height <= 0) return JNI_FALSE;
+    if (!session || !nv21Array || !validFrameDims(width, height)) return JNI_FALSE;
     const jlong len = env->GetArrayLength(nv21Array);
-    if (len < (static_cast<jlong>(width) * height * 3) / 2) return JNI_FALSE;
+    if (len < static_cast<jlong>(width) * height * 3 / 2) return JNI_FALSE;
 
     auto* ptr = reinterpret_cast<uint8_t*>(env->GetByteArrayElements(nv21Array, nullptr));
     if (!ptr) return JNI_FALSE;
@@ -538,7 +560,7 @@ Java_com_astro_eyepiece_isp_AstroIspBridge_nativeProcessFrameNv21(
     astro::StackStats st;
     {
         std::lock_guard<std::mutex> lock(session->mutex);
-        accepted = session->stacker.processFrame(frame);
+        accepted = session->stacker.processFrame(std::move(frame));
         st = session->stacker.stats();
     }
 
@@ -562,7 +584,7 @@ Java_com_astro_eyepiece_isp_AstroIspBridge_nativeProcessFrameNv21(
 JNIEXPORT jboolean JNICALL
 Java_com_astro_eyepiece_isp_AstroIspBridge_nativeComputeHistogramNv21(
     JNIEnv* env, jobject, jbyteArray nv21Array, jint width, jint height, jfloatArray outBins) {
-    if (!nv21Array || !outBins || width <= 0 || height <= 0 || env->GetArrayLength(outBins) < 256) return JNI_FALSE;
+    if (!nv21Array || !outBins || !validFrameDims(width, height) || env->GetArrayLength(outBins) < 256) return JNI_FALSE;
     const jlong len = env->GetArrayLength(nv21Array);
     if (len < static_cast<jlong>(width) * height) return JNI_FALSE;
 
@@ -632,9 +654,9 @@ Java_com_astro_eyepiece_isp_AstroIspBridge_nativeAnalyzeFocusRoiNv21(
     jbyteArray nv21Array, jint width, jint height,
     jint centerX, jint centerY, jint roiSize, jboolean nightVision,
     jintArray outArgb, jfloatArray outMetrics) {
-    if (!nv21Array || !outArgb || !outMetrics || width <= 0 || height <= 0 || roiSize < 8) return JNI_FALSE;
-    if (static_cast<jlong>(env->GetArrayLength(nv21Array)) < (static_cast<jlong>(width) * height * 3) / 2) return JNI_FALSE;
-    if (static_cast<jlong>(env->GetArrayLength(outArgb)) < static_cast<jlong>(roiSize) * roiSize) return JNI_FALSE;
+    if (!nv21Array || !outArgb || !outMetrics || roiSize < 8 || !validFrameDims(width, height)) return JNI_FALSE;
+    if (env->GetArrayLength(nv21Array) < static_cast<jlong>(width) * height * 3 / 2) return JNI_FALSE;
+    if (env->GetArrayLength(outArgb) < static_cast<jlong>(roiSize) * roiSize) return JNI_FALSE;
     if (env->GetArrayLength(outMetrics) < 4) return JNI_FALSE;
 
     const int half = roiSize / 2;
@@ -694,7 +716,7 @@ Java_com_astro_eyepiece_isp_AstroIspBridge_nativeAnalyzeFocusRoiStack(
     jintArray outArgb, jfloatArray outMetrics) {
     auto* session = fromHandle(handle);
     if (!session || !outArgb || !outMetrics || roiSize < 8) return JNI_FALSE;
-    if (env->GetArrayLength(outArgb) < roiSize * roiSize) return JNI_FALSE;
+    if (env->GetArrayLength(outArgb) < static_cast<jlong>(roiSize) * roiSize) return JNI_FALSE;
     if (env->GetArrayLength(outMetrics) < 4) return JNI_FALSE;
 
     std::vector<float> luma(static_cast<size_t>(roiSize) * roiSize);

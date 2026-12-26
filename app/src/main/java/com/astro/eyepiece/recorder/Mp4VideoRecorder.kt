@@ -2,8 +2,6 @@ package com.astro.eyepiece.recorder
 
 import android.content.ContentValues
 import android.content.Context
-import android.graphics.ImageFormat
-import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
@@ -21,6 +19,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -34,22 +33,17 @@ data class Mp4RecordingStats(
 /**
  * Hardware-accelerated H.264 MediaCodec + MediaMuxer MP4 recorder that encodes live NV21 frames
  * directly into MediaStore Movies/AstroEyepiece without blocking the UVC preview callback.
- *
- * All per-recording mutable state is isolated inside [RecordingSession] so an async drain/stop of
- * a previous recording can never race with starting a new recording.
  */
 class Mp4VideoRecorder(private val context: Context) : Closeable {
 
-    private class RecordingSession(
+    private class EncoderSession(
         val codec: MediaCodec,
         val muxer: MediaMuxer,
-        val uri: Uri,
         val pfd: ParcelFileDescriptor,
+        val uri: Uri,
         val fileName: String,
         val encWidth: Int,
         val encHeight: Int,
-        val encStride: Int,
-        val encSliceHeight: Int,
         val usePlanarI420: Boolean,
         val startTimeNs: Long
     ) {
@@ -59,6 +53,7 @@ class Mp4VideoRecorder(private val context: Context) : Closeable {
         val framesDropped = AtomicInteger(0)
         var trackIndex = -1
         var muxerStarted = false
+        var frameScratch = ByteArray(0)
         var yuvScratch = ByteArray(0)
     }
 
@@ -67,27 +62,32 @@ class Mp4VideoRecorder(private val context: Context) : Closeable {
     }
 
     @Volatile
-    private var activeSession: RecordingSession? = null
+    private var closed = false
+
+    @Volatile
+    private var activeSession: EncoderSession? = null
+
+    @Volatile
+    private var lastStats = Mp4RecordingStats()
 
     fun isRecording(): Boolean = activeSession?.active?.get() == true
 
     fun getStats(): Mp4RecordingStats {
-        val s = activeSession ?: return Mp4RecordingStats()
-        val elapsed = if (s.active.get() && s.startTimeNs > 0L) {
-            ((System.nanoTime() - s.startTimeNs) / 1_000_000_000.0).toFloat().coerceAtLeast(0f)
-        } else 0f
+        val session = activeSession ?: return lastStats
+        val elapsed = ((System.nanoTime() - session.startTimeNs) / 1_000_000_000.0)
+            .toFloat().coerceAtLeast(0f)
         return Mp4RecordingStats(
-            framesEncoded = s.framesEncoded.get(),
-            framesDropped = s.framesDropped.get(),
+            framesEncoded = session.framesEncoded.get(),
+            framesDropped = session.framesDropped.get(),
             elapsedSec = elapsed,
-            fileName = s.fileName
+            fileName = session.fileName
         )
     }
 
     @Suppress("DEPRECATION")
     fun start(width: Int, height: Int, fps: Int = 30): String? {
-        val existing = activeSession
-        if (existing != null && existing.active.get()) return existing.fileName
+        if (closed) return null
+        activeSession?.let { if (it.active.get()) return it.fileName }
         val alignedW = width and 1.inv()
         val alignedH = height and 1.inv()
         if (alignedW < 64 || alignedH < 64) return null
@@ -114,7 +114,7 @@ class Mp4VideoRecorder(private val context: Context) : Closeable {
         var createdMuxer: MediaMuxer? = null
         return try {
             val (codecName, colorFormat) = selectAvcEncoderColorFormat()
-            val planarI420 = (colorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar)
+            val usePlanarI420 = (colorFormat == MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Planar)
 
             val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, alignedW, alignedH).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, colorFormat)
@@ -133,31 +133,22 @@ class Mp4VideoRecorder(private val context: Context) : Closeable {
             mc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             mc.start()
 
-            val inFmt = runCatching { mc.inputFormat }.getOrNull()
-            val encStride = if (inFmt != null && inFmt.containsKey(MediaFormat.KEY_STRIDE)) {
-                inFmt.getInteger(MediaFormat.KEY_STRIDE).coerceAtLeast(alignedW)
-            } else alignedW
-            val encSliceHeight = if (inFmt != null && inFmt.containsKey(MediaFormat.KEY_SLICE_HEIGHT)) {
-                inFmt.getInteger(MediaFormat.KEY_SLICE_HEIGHT).coerceAtLeast(alignedH)
-            } else alignedH
-
             val mm = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             createdMuxer = mm
 
-            val session = RecordingSession(
+            val session = EncoderSession(
                 codec = mc,
                 muxer = mm,
-                uri = uri,
                 pfd = pfd,
+                uri = uri,
                 fileName = fileName,
                 encWidth = alignedW,
                 encHeight = alignedH,
-                encStride = encStride,
-                encSliceHeight = encSliceHeight,
-                usePlanarI420 = planarI420,
+                usePlanarI420 = usePlanarI420,
                 startTimeNs = System.nanoTime()
             )
             activeSession = session
+            lastStats = Mp4RecordingStats(fileName = fileName)
             fileName
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start MediaCodec MP4 recorder: ${e.message}", e)
@@ -171,6 +162,7 @@ class Mp4VideoRecorder(private val context: Context) : Closeable {
     }
 
     fun enqueueNv21Frame(nv21: ByteArray, width: Int, height: Int) {
+        if (closed) return
         val session = activeSession ?: return
         if (!session.active.get()) return
         if (width < session.encWidth || height < session.encHeight) return
@@ -178,13 +170,21 @@ class Mp4VideoRecorder(private val context: Context) : Closeable {
             session.framesDropped.incrementAndGet()
             return
         }
-        val frameCopy = nv21.copyOf(width * height * 3 / 2)
+        val frameSize = width * height * 3 / 2
+        if (nv21.size < frameSize) {
+            session.busy.set(false)
+            return
+        }
+        if (session.frameScratch.size != frameSize) {
+            session.frameScratch = ByteArray(frameSize)
+        }
+        System.arraycopy(nv21, 0, session.frameScratch, 0, frameSize)
         val ptsUs = ((System.nanoTime() - session.startTimeNs) / 1000L).coerceAtLeast(0L)
         try {
             encoderExecutor.execute {
                 try {
                     if (session.active.get()) {
-                        encodeFrameInternal(session, frameCopy, width, height, ptsUs)
+                        encodeFrameInternal(session, width, height, ptsUs)
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "MP4 frame encode error: ${e.message}")
@@ -198,21 +198,20 @@ class Mp4VideoRecorder(private val context: Context) : Closeable {
     }
 
     fun stop(): Mp4RecordingStats {
-        val session = activeSession ?: return Mp4RecordingStats()
+        val session = activeSession ?: return lastStats
         if (!session.active.compareAndSet(true, false)) {
-            return Mp4RecordingStats()
+            return lastStats
         }
-        activeSession = null
-
-        val elapsed = if (session.startTimeNs > 0L) {
-            ((System.nanoTime() - session.startTimeNs) / 1_000_000_000.0).toFloat().coerceAtLeast(0f)
-        } else 0f
+        val elapsed = ((System.nanoTime() - session.startTimeNs) / 1_000_000_000.0)
+            .toFloat().coerceAtLeast(0f)
         val finalStats = Mp4RecordingStats(
             framesEncoded = session.framesEncoded.get(),
             framesDropped = session.framesDropped.get(),
             elapsedSec = elapsed,
             fileName = session.fileName
         )
+        lastStats = finalStats
+        activeSession = null
 
         val finalizeTask = Runnable {
             try {
@@ -230,75 +229,53 @@ class Mp4VideoRecorder(private val context: Context) : Closeable {
             } catch (e: Exception) {
                 Log.w(TAG, "Drain on stop warning: ${e.message}")
             } finally {
-                releaseSessionResources(session)
+                runCatching { session.codec.stop() }
+                runCatching { session.codec.release() }
+                if (session.muxerStarted) {
+                    runCatching { session.muxer.stop() }
+                }
+                runCatching { session.muxer.release() }
+                runCatching { session.pfd.close() }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    runCatching {
+                        val done = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
+                        context.contentResolver.update(session.uri, done, null, null)
+                    }
+                }
             }
         }
-
         try {
             encoderExecutor.execute(finalizeTask)
         } catch (_: RejectedExecutionException) {
-            releaseSessionResources(session)
+            finalizeTask.run()
         }
         return finalStats
     }
 
-    private fun releaseSessionResources(session: RecordingSession) {
-        runCatching { session.codec.stop() }
-        runCatching { session.codec.release() }
-        if (session.muxerStarted) {
-            runCatching { session.muxer.stop() }
+    private fun encodeFrameInternal(session: EncoderSession, srcW: Int, srcH: Int, ptsUs: Long) {
+        val yuvSize = session.encWidth * session.encHeight * 3 / 2
+        if (session.yuvScratch.size != yuvSize) {
+            session.yuvScratch = ByteArray(yuvSize)
         }
-        runCatching { session.muxer.release() }
-        runCatching { session.pfd.close() }
-        if (session.muxerStarted && session.framesEncoded.get() > 0) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                runCatching {
-                    val done = ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) }
-                    context.contentResolver.update(session.uri, done, null, null)
-                }
-            }
-        } else {
-            runCatching {
-                context.contentResolver.delete(session.uri, null, null)
-            }
-        }
-    }
+        convertNv21ToEncoderYuv(
+            session.frameScratch,
+            srcW,
+            srcH,
+            session.yuvScratch,
+            session.encWidth,
+            session.encHeight,
+            session.usePlanarI420
+        )
 
-    private fun encodeFrameInternal(
-        session: RecordingSession,
-        nv21: ByteArray,
-        srcW: Int,
-        srcH: Int,
-        ptsUs: Long
-    ) {
-        val mc = session.codec
-        val inputIndex = mc.dequeueInputBuffer(10_000)
+        val inputIndex = session.codec.dequeueInputBuffer(10_000)
         if (inputIndex >= 0) {
-            val inputImage = runCatching { mc.getInputImage(inputIndex) }.getOrNull()
-            if (inputImage != null && inputImage.format == ImageFormat.YUV_420_888) {
-                val bytesFilled = fillInputImageFromNv21(inputImage, nv21, srcW, srcH, session.encWidth, session.encHeight)
-                mc.queueInputBuffer(inputIndex, 0, bytesFilled, ptsUs, 0)
+            val inputBuffer = session.codec.getInputBuffer(inputIndex)
+            if (inputBuffer != null) {
+                inputBuffer.clear()
+                val copyLen = minOf(inputBuffer.remaining(), yuvSize)
+                inputBuffer.put(session.yuvScratch, 0, copyLen)
+                session.codec.queueInputBuffer(inputIndex, 0, copyLen, ptsUs, 0)
                 session.framesEncoded.incrementAndGet()
-            } else {
-                val yuvSize = session.encStride * session.encSliceHeight * 3 / 2
-                if (session.yuvScratch.size != yuvSize) {
-                    session.yuvScratch = ByteArray(yuvSize)
-                }
-                convertNv21ToEncoderYuv(
-                    nv21, srcW, srcH,
-                    session.yuvScratch,
-                    session.encWidth, session.encHeight,
-                    session.encStride, session.encSliceHeight,
-                    session.usePlanarI420
-                )
-                val inputBuffer = mc.getInputBuffer(inputIndex)
-                if (inputBuffer != null) {
-                    inputBuffer.clear()
-                    val copyLen = minOf(inputBuffer.remaining(), yuvSize)
-                    inputBuffer.put(session.yuvScratch, 0, copyLen)
-                    mc.queueInputBuffer(inputIndex, 0, copyLen, ptsUs, 0)
-                    session.framesEncoded.incrementAndGet()
-                }
             }
         } else {
             session.framesDropped.incrementAndGet()
@@ -306,67 +283,13 @@ class Mp4VideoRecorder(private val context: Context) : Closeable {
         drainEncoder(session, endOfStream = false)
     }
 
-    private fun fillInputImageFromNv21(
-        image: Image,
-        nv21: ByteArray,
-        srcW: Int,
-        srcH: Int,
-        dstW: Int,
-        dstH: Int
-    ): Int {
-        val yPlane = image.planes[0]
-        val uPlane = image.planes[1]
-        val vPlane = image.planes[2]
-
-        val yBuf = yPlane.buffer
-        val yRowStride = yPlane.rowStride
-        val yPixelStride = yPlane.pixelStride
-        for (y in 0 until dstH) {
-            val rowOff = y * yRowStride
-            val srcRow = y * srcW
-            if (yPixelStride == 1) {
-                yBuf.position(rowOff)
-                yBuf.put(nv21, srcRow, dstW)
-            } else {
-                for (x in 0 until dstW) {
-                    yBuf.put(rowOff + x * yPixelStride, nv21[srcRow + x])
-                }
-            }
-        }
-
-        val uBuf = uPlane.buffer
-        val vBuf = vPlane.buffer
-        val uRowStride = uPlane.rowStride
-        val vRowStride = vPlane.rowStride
-        val uPixelStride = uPlane.pixelStride
-        val vPixelStride = vPlane.pixelStride
-
-        val srcUvBase = srcW * srcH
-        val halfW = dstW / 2
-        val halfH = dstH / 2
-        for (y in 0 until halfH) {
-            val srcRow = srcUvBase + y * srcW
-            val uRow = y * uRowStride
-            val vRow = y * vRowStride
-            for (x in 0 until halfW) {
-                val vVal = nv21[srcRow + x * 2]
-                val uVal = nv21[srcRow + x * 2 + 1]
-                uBuf.put(uRow + x * uPixelStride, uVal)
-                vBuf.put(vRow + x * vPixelStride, vVal)
-            }
-        }
-        return dstW * dstH * 3 / 2
-    }
-
-    private fun drainEncoder(session: RecordingSession, endOfStream: Boolean) {
-        val mc = session.codec
-        val mm = session.muxer
+    private fun drainEncoder(session: EncoderSession, endOfStream: Boolean) {
         val bufferInfo = MediaCodec.BufferInfo()
         val timeoutUs = if (endOfStream) 10_000L else 0L
         val eosDeadlineNs = if (endOfStream) System.nanoTime() + EOS_DRAIN_TIMEOUT_NS else 0L
         var emptyTries = 0
         while (true) {
-            val outIndex = mc.dequeueOutputBuffer(bufferInfo, timeoutUs)
+            val outIndex = session.codec.dequeueOutputBuffer(bufferInfo, timeoutUs)
             when {
                 outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                     if (!endOfStream) break
@@ -378,22 +301,22 @@ class Mp4VideoRecorder(private val context: Context) : Closeable {
                 }
                 outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                     if (!session.muxerStarted) {
-                        session.trackIndex = mm.addTrack(mc.outputFormat)
-                        mm.start()
+                        session.trackIndex = session.muxer.addTrack(session.codec.outputFormat)
+                        session.muxer.start()
                         session.muxerStarted = true
                     }
                 }
                 outIndex >= 0 -> {
                     emptyTries = 0
-                    val outBuf = mc.getOutputBuffer(outIndex)
+                    val outBuf = session.codec.getOutputBuffer(outIndex)
                     if (outBuf != null && bufferInfo.size > 0 && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
                         if (session.muxerStarted && session.trackIndex >= 0) {
                             outBuf.position(bufferInfo.offset)
                             outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                            mm.writeSampleData(session.trackIndex, outBuf, bufferInfo)
+                            session.muxer.writeSampleData(session.trackIndex, outBuf, bufferInfo)
                         }
                     }
-                    mc.releaseOutputBuffer(outIndex, false)
+                    session.codec.releaseOutputBuffer(outIndex, false)
                     if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                         break
                     }
@@ -428,29 +351,26 @@ class Mp4VideoRecorder(private val context: Context) : Closeable {
         dst: ByteArray,
         dstW: Int,
         dstH: Int,
-        dstStride: Int,
-        dstSliceHeight: Int,
         planarI420: Boolean
     ) {
-        // Copy Y plane honoring encoder row stride
-        if (srcW == dstW && srcW == dstStride && srcH == dstH) {
+        // Copy Y plane
+        if (srcW == dstW && srcH == dstH) {
             System.arraycopy(nv21, 0, dst, 0, dstW * dstH)
         } else {
             for (y in 0 until dstH) {
-                System.arraycopy(nv21, y * srcW, dst, y * dstStride, dstW)
+                System.arraycopy(nv21, y * srcW, dst, y * dstW, dstW)
             }
         }
         val srcUvBase = srcW * srcH
-        val dstUvBase = dstStride * dstSliceHeight
+        val dstUvBase = dstW * dstH
         val halfH = dstH / 2
         val halfW = dstW / 2
-        val uvRowStride = dstStride / 2
 
         if (!planarI420) {
             // NV21 (V, U) -> NV12 (U, V)
+            var outPos = dstUvBase
             for (y in 0 until halfH) {
                 var inPos = srcUvBase + y * srcW
-                var outPos = dstUvBase + y * dstStride
                 for (x in 0 until halfW) {
                     val v = nv21[inPos]
                     val u = nv21[inPos + 1]
@@ -462,11 +382,10 @@ class Mp4VideoRecorder(private val context: Context) : Closeable {
             }
         } else {
             // NV21 (V, U) -> I420 (all U then all V)
-            val vPlaneBase = dstUvBase + uvRowStride * (dstSliceHeight / 2)
+            var uPos = dstUvBase
+            var vPos = dstUvBase + halfW * halfH
             for (y in 0 until halfH) {
                 var inPos = srcUvBase + y * srcW
-                var uPos = dstUvBase + y * uvRowStride
-                var vPos = vPlaneBase + y * uvRowStride
                 for (x in 0 until halfW) {
                     dst[vPos++] = nv21[inPos]
                     dst[uPos++] = nv21[inPos + 1]
@@ -477,8 +396,10 @@ class Mp4VideoRecorder(private val context: Context) : Closeable {
     }
 
     override fun close() {
+        closed = true
         stop()
         encoderExecutor.shutdown()
+        runCatching { encoderExecutor.awaitTermination(1200L, TimeUnit.MILLISECONDS) }
     }
 
     companion object {

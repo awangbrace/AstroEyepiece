@@ -11,6 +11,9 @@ namespace {
 
 constexpr float kMadToSigma = 1.4826f;
 constexpr float kMinFlatFloor = 0.05f; // Guard against division by near-zero vignetted corners
+constexpr float kMinStarSeparationPx = 6.0f;
+constexpr int   kMaxHypotheses = 400;
+constexpr int   kMaxRefMatchesPerTri = 12;
 
 struct TriangleDesc {
     int i, j, k;     // Star indices ordered opposite to sides: c (longest) >= b >= a
@@ -265,7 +268,7 @@ std::vector<StarPoint> LiveStacker::detectStars(const std::vector<float>& luma,
     constexpr int kBoxRadius = 5;
     std::vector<StarPoint> candidates;
 
-    // 1. Find local maxima in 5x5 neighborhood above threshold
+    // 1. Find local maxima in 5x5 neighborhood above threshold (tie-break saturated plateaus)
     for (int y = kBorder; y < height - kBorder; ++y) {
         for (int x = kBorder; x < width - kBorder; ++x) {
             float center = luma[static_cast<size_t>(y) * width + x];
@@ -275,7 +278,8 @@ std::vector<StarPoint> LiveStacker::detectStars(const std::vector<float>& luma,
             for (int dy = -2; dy <= 2 && isPeak; ++dy) {
                 for (int dx = -2; dx <= 2; ++dx) {
                     if (dx == 0 && dy == 0) continue;
-                    if (luma[static_cast<size_t>(y + dy) * width + (x + dx)] > center) {
+                    float nb = luma[static_cast<size_t>(y + dy) * width + (x + dx)];
+                    if (nb > center || (nb == center && (dy < 0 || (dy == 0 && dx < 0)))) {
                         isPeak = false;
                         break;
                     }
@@ -330,23 +334,22 @@ std::vector<StarPoint> LiveStacker::detectStars(const std::vector<float>& luma,
         return a.flux > b.flux;
     });
 
-    // Non-maximum suppression: merge duplicate detections from saturated flat-top stars
+    // Non-maximum suppression: avoid duplicate centroids on saturated bright stars
+    constexpr float kMinSep2 = kMinStarSeparationPx * kMinStarSeparationPx;
     std::vector<StarPoint> stars;
     stars.reserve(candidates.size());
-    for (const auto& cand : candidates) {
-        bool duplicate = false;
-        const float minSep = std::max(6.0f, cand.fwhm * 1.5f);
-        const float minSep2 = minSep * minSep;
+    for (const auto& c : candidates) {
+        bool tooClose = false;
         for (const auto& kept : stars) {
-            const float dx = cand.x - kept.x;
-            const float dy = cand.y - kept.y;
-            if (dx * dx + dy * dy < minSep2) {
-                duplicate = true;
+            float dx = c.x - kept.x;
+            float dy = c.y - kept.y;
+            if (dx * dx + dy * dy < kMinSep2) {
+                tooClose = true;
                 break;
             }
         }
-        if (!duplicate) {
-            stars.push_back(cand);
+        if (!tooClose) {
+            stars.push_back(c);
         }
     }
 
@@ -388,18 +391,27 @@ RigidTransform2D LiveStacker::estimateRigidTransform(const std::vector<StarPoint
     std::vector<std::pair<StarPoint, StarPoint>> seed(3);
     std::vector<std::pair<StarPoint, StarPoint>> inlierPairs;
     inlierPairs.reserve(nCur);
+    std::vector<uint8_t> refUsed(nRef, 0);
 
     bool foundConsensus = false;
+    int hypothesesTested = 0;
     for (const auto& ct : curTris) {
-        if (foundConsensus) break;
+        if (foundConsensus || hypothesesTested >= kMaxHypotheses) break;
         auto itLow = std::lower_bound(refTris.begin(), refTris.end(), ct.ratioB - tol,
                                       [](const TriangleDesc& t, float val) { return t.ratioB < val; });
 
-        for (auto it = itLow; it != refTris.end() && it->ratioB <= ct.ratioB + tol; ++it) {
+        int matchedForThisTri = 0;
+        for (auto it = itLow;
+             it != refTris.end() && it->ratioB <= ct.ratioB + tol &&
+             matchedForThisTri < kMaxRefMatchesPerTri && hypothesesTested < kMaxHypotheses;
+             ++it) {
             if (std::fabs(it->ratioA - ct.ratioA) > tol) continue;
             // Same optical train -> triangle perimeter scale must match within 5%
             float scaleRatio = ct.perimeter / it->perimeter;
             if (scaleRatio < 0.95f || scaleRatio > 1.05f) continue;
+
+            ++matchedForThisTri;
+            ++hypothesesTested;
 
             // Hypothesis transform from the 3 matched triangle vertices (reusing preallocated buffer)
             seed[0] = {refStars[it->i], curStars[ct.i]};
@@ -408,10 +420,11 @@ RigidTransform2D LiveStacker::estimateRigidTransform(const std::vector<StarPoint
             RigidTransform2D hyp = fitRigid2D(seed);
             if (!hyp.valid) continue;
 
-            // Count inliers across all top stars
+            // Count unique 1-to-1 inliers across top stars
             const float c = std::cos(hyp.thetaRad);
             const float s = std::sin(hyp.thetaRad);
             inlierPairs.clear();
+            std::fill(refUsed.begin(), refUsed.end(), 0);
 
             for (int ci = 0; ci < nCur; ++ci) {
                 const float tx = c * curStars[ci].x - s * curStars[ci].y + hyp.dx;
@@ -420,6 +433,7 @@ RigidTransform2D LiveStacker::estimateRigidTransform(const std::vector<StarPoint
                 int bestRi = -1;
                 float bestD2 = tolPx2;
                 for (int ri = 0; ri < nRef; ++ri) {
+                    if (refUsed[ri]) continue;
                     const float ex = tx - refStars[ri].x;
                     const float ey = ty - refStars[ri].y;
                     const float d2 = ex * ex + ey * ey;
@@ -429,6 +443,7 @@ RigidTransform2D LiveStacker::estimateRigidTransform(const std::vector<StarPoint
                     }
                 }
                 if (bestRi >= 0) {
+                    refUsed[bestRi] = 1;
                     inlierPairs.emplace_back(refStars[bestRi], curStars[ci]);
                 }
             }
@@ -460,6 +475,7 @@ void LiveStacker::warpAndAccumulate(const ImageF32& src,
                                     int newCount) {
     const int w = stackBuf.width;
     const int h = stackBuf.height;
+    if (src.width != w || src.height != h || newCount <= 0) return;
 
     // Inverse mapping: for each output pixel (x_ref, y_ref), sample source at (x_cur, y_cur)
     const float c = std::cos(tfCurToRef.thetaRad);
@@ -511,7 +527,8 @@ void LiveStacker::warpAndAccumulate(const ImageF32& src,
     };
 
     const int hwThreads = static_cast<int>(std::thread::hardware_concurrency());
-    const int numThreads = (w * h >= 300000 && hwThreads > 1) ? std::min(4, hwThreads) : 1;
+    const int numThreads = (static_cast<int64_t>(w) * h >= 500000 && hwThreads > 1)
+        ? std::min(4, hwThreads) : 1;
     if (numThreads <= 1) {
         processRows(0, h);
     } else {
@@ -535,16 +552,20 @@ void LiveStacker::warpAndAccumulate(const ImageF32& src,
 
 bool LiveStacker::processFrame(const ImageF32& rawFrame) {
     if (rawFrame.empty()) return false;
-
-    // 1. Copy & apply Dark/Flat calibration
     ImageF32 frame = rawFrame;
+    return processFrame(std::move(frame));
+}
+
+bool LiveStacker::processFrame(ImageF32&& frame) {
+    if (frame.empty()) return false;
+
+    // 1. Apply Dark/Flat calibration in-place (zero extra 15MB copy)
     calibration_.calibrateInPlace(frame);
 
-    // 2. Compute luminance & detect stars
-    std::vector<float> luma;
-    computeLuminance(frame, luma);
+    // 2. Compute luminance & detect stars (reusing member scratch buffer)
+    computeLuminance(frame, lumaScratch_);
     float medianFwhm = 0.0f;
-    auto stars = detectStars(luma, frame.width, frame.height, medianFwhm);
+    auto stars = detectStars(lumaScratch_, frame.width, frame.height, medianFwhm);
 
     stats_.lastFrameFwhm = medianFwhm;
     stats_.lastStarsFound = static_cast<int>(stars.size());
@@ -559,7 +580,7 @@ bool LiveStacker::processFrame(const ImageF32& rawFrame) {
 
     // 4. First valid frame initializes reference & stack buffer
     if (!hasReference_) {
-        stackBuffer_ = frame;
+        stackBuffer_ = std::move(frame);
         refStars_ = std::move(stars);
         hasReference_ = true;
         stats_.framesAccepted = 1;

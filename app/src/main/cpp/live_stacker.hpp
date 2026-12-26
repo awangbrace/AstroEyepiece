@@ -102,6 +102,7 @@ public:
     // Process one incoming frame: calibrate -> detect stars -> FWHM filter -> align -> stack.
     // Returns true if the frame was accepted and added to the stack.
     bool processFrame(const ImageF32& rawFrame);
+    bool processFrame(ImageF32&& ownedFrame);
 
     // Access current 32-bit float stacked result (ready to upload to OpenGL ES GL_RGB16F / GL_RGBA16F)
     const ImageF32& stackedImage() const { return stackBuffer_; }
@@ -130,6 +131,7 @@ private:
     StackStats stats_;
 
     ImageF32 stackBuffer_;
+    std::vector<float> lumaScratch_;
     std::vector<StarPoint> refStars_;
     bool hasReference_ = false;
 };

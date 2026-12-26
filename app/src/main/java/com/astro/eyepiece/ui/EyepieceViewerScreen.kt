@@ -49,7 +49,9 @@ import com.astro.eyepiece.camera.FocusMetricMode
 import com.astro.eyepiece.camera.RecordingLimitMode
 import com.astro.eyepiece.isp.MtfStretchParams
 import com.astro.eyepiece.renderer.AstroGlRenderer
+import android.os.SystemClock
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 
 private val NightVisionColors = darkColorScheme(
     primary = Color(0xFFFF5252),
@@ -83,6 +85,8 @@ private val AstroDarkColors = darkColorScheme(
 @Composable
 fun EyepieceViewerScreen(
     state: EyepieceUiState,
+    histogramBinsFlow: StateFlow<FloatArray>,
+    focusAssistFlow: StateFlow<FocusAssistState>,
     statusBanner: String?,
     voiceShutterEnabled: Boolean,
     shutterFlashTick: Int,
@@ -129,6 +133,8 @@ fun EyepieceViewerScreen(
     onToggleLiveStack: () -> Unit,
     onAutoStretch: () -> Unit,
     onUpdateMtf: (MtfStretchParams) -> Unit,
+    onSetStretchEnabled: (Boolean) -> Unit,
+    onResetMtfStretch: () -> Unit,
     onCaptureDark: () -> Unit,
     onCaptureFlat: () -> Unit,
     onClearCalibration: () -> Unit,
@@ -176,11 +182,15 @@ fun EyepieceViewerScreen(
                     }
                 )
 
+                var lastTransformTsMs by remember { mutableLongStateOf(0L) }
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .pointerInput(Unit) {
                             detectTransformGestures { _, pan, zoom, _ ->
+                                if (abs(zoom - 1f) > 0.005f || abs(pan.x) > 1f || abs(pan.y) > 1f) {
+                                    lastTransformTsMs = SystemClock.uptimeMillis()
+                                }
                                 val w = viewportSize.width.coerceAtLeast(1).toFloat()
                                 val h = viewportSize.height.coerceAtLeast(1).toFloat()
                                 onTransformGesture(zoom, pan.x / w, pan.y / h)
@@ -189,6 +199,7 @@ fun EyepieceViewerScreen(
                         .pointerInput(Unit) {
                             detectTapGestures(
                                 onTap = { offset ->
+                                    if (SystemClock.uptimeMillis() - lastTransformTsMs < 250L) return@detectTapGestures
                                     val w = viewportSize.width.coerceAtLeast(1).toFloat()
                                     val h = viewportSize.height.coerceAtLeast(1).toFloat()
                                     onTapFocusPoint(offset.x / w, offset.y / h)
@@ -198,22 +209,12 @@ fun EyepieceViewerScreen(
                         }
                 )
 
-                // Viewfinder focus target box marker
-                if (state.focusAssist.active) {
-                    val markerColor = if (state.display.nightVisionMode) Color(0xFFFF5252) else Color(0xFF00E676)
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        val cx = state.focusAssist.centerNormX * size.width
-                        val cy = state.focusAssist.centerNormY * size.height
-                        val boxHalf = if (state.focusAssist.zoomFactor >= 8) 20f else 32f
-                        drawRect(
-                            color = markerColor,
-                            topLeft = Offset(cx - boxHalf, cy - boxHalf),
-                            size = Size(boxHalf * 2f, boxHalf * 2f),
-                            style = Stroke(width = 2f)
-                        )
-                        drawLine(markerColor.copy(alpha = 0.7f), Offset(cx - 8f, cy), Offset(cx + 8f, cy), strokeWidth = 1.5f)
-                        drawLine(markerColor.copy(alpha = 0.7f), Offset(cx, cy - 8f), Offset(cx, cy + 8f), strokeWidth = 1.5f)
-                    }
+                // Viewfinder focus target box marker (subscribes locally to focusAssistFlow)
+                if (state.focusAssistActive) {
+                    FocusTargetOverlay(
+                        focusAssistFlow = focusAssistFlow,
+                        nightVision = state.display.nightVisionMode
+                    )
                 }
 
                 // Dark-adaptation-friendly subtle red border flash on snapshot capture
@@ -365,7 +366,7 @@ fun EyepieceViewerScreen(
                         Icon(
                             imageVector = Icons.Default.CenterFocusStrong,
                             contentDescription = "4x/8x 对焦放大窗",
-                            tint = if (state.focusAssist.active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            tint = if (state.focusAssistActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.size(25.dp)
                         )
                     }
@@ -453,9 +454,9 @@ fun EyepieceViewerScreen(
                 }
 
                 // 4. Top-left 4x/8x Pixel Focus Assist PiP + FWHM & Lunar Sharpness Curve
-                if (state.focusAssist.active) {
+                if (state.focusAssistActive) {
                     FocusAssistPipCard(
-                        focus = state.focusAssist,
+                        focusAssistFlow = focusAssistFlow,
                         nightVision = state.display.nightVisionMode,
                         onToggleZoom = onToggleFocusZoom,
                         onCycleMode = onCycleFocusMetricMode,
@@ -470,7 +471,7 @@ fun EyepieceViewerScreen(
                 // 5. Bottom-left live 256-bin Histogram overlay card
                 if (state.showHistogram) {
                     LiveHistogramCard(
-                        bins = state.histogramBins,
+                        histogramBinsFlow = histogramBinsFlow,
                         mtf = state.display.mtf,
                         nightVision = state.display.nightVisionMode,
                         modifier = Modifier
@@ -707,7 +708,15 @@ fun EyepieceViewerScreen(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text("MTF 拉伸曲线", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
+                                    Text("启用 MTF 拉伸", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
+                                    Switch(checked = state.display.stretchEnabled, onCheckedChange = onSetStretchEnabled)
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text("MTF 拉伸曲线", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     TextButton(onClick = onAutoStretch) {
                                         Text("自动拉伸", color = MaterialTheme.colorScheme.primary)
                                     }
@@ -730,8 +739,8 @@ fun EyepieceViewerScreen(
                                     onValueChange = { onUpdateMtf(mtf.copy(whitePoint = it.coerceAtLeast(mtf.blackPoint + 0.01f))) },
                                     valueRange = 0.2f..1.0f
                                 )
-                                OutlinedButton(onClick = { onUpdateMtf(MtfStretchParams()) }, modifier = Modifier.fillMaxWidth()) {
-                                    Text("重置拉伸", color = MaterialTheme.colorScheme.onSurface)
+                                OutlinedButton(onClick = onResetMtfStretch, modifier = Modifier.fillMaxWidth()) {
+                                    Text("关闭并重置拉伸", color = MaterialTheme.colorScheme.onSurface)
                                 }
                             }
                             2 -> {
@@ -946,6 +955,7 @@ fun EyepieceViewerScreen(
                 if (showDebugLogDialog) {
                     DebugLogDialog(
                         logs = debugLogs,
+                        nightVision = state.display.nightVisionMode,
                         onDismiss = { showDebugLogDialog = false },
                         onCopy = onCopyDebugLogs,
                         onClear = onClearDebugLogs
@@ -1061,7 +1071,7 @@ private fun ShootingGuideDialog(
                         )
                         GuideSectionCard(
                             title = "3. 常用手势与无触碰拍摄",
-                            body = "• 双指缩放 / 拖动画面，双击恢复 1x 居中\n• 左侧语音图标：支持喊「拍照」「快门」或离线拍手抓拍，避免碰触望远镜引起抖动\n• 顶部月亮图标：开启暗夜红光模式，保护夜间暗视觉",
+                            body = "• 双指缩放 / 拖动画面，双击恢复 1x 居中\n• 左侧语音图标：支持喊「拍照」「快门」或离线拍手抓拍，避免碰触望远镜引起抖动\n• 左侧月亮图标：开启暗夜红光模式，保护夜间暗视觉",
                             cardBg = cardBg, accent = accent, bodyColor = bodyColor
                         )
                     }
@@ -1167,10 +1177,15 @@ private fun GuideSectionCard(
 @Composable
 private fun DebugLogDialog(
     logs: List<String>,
+    nightVision: Boolean,
     onDismiss: () -> Unit,
     onCopy: () -> Unit,
     onClear: () -> Unit
 ) {
+    val dialogBg = if (nightVision) Color(0xF5140404) else Color(0xF210141C)
+    val boxBg = if (nightVision) Color(0xFF0A0000) else Color(0xFF070A0F)
+    val boxBorder = if (nightVision) Color(0xFF6E1A1A) else Color(0xFF263238)
+    val logTextColor = if (nightVision) Color(0xFFFF8A80) else Color(0xFFB0BEC5)
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -1179,7 +1194,7 @@ private fun DebugLogDialog(
             modifier = Modifier
                 .fillMaxWidth(0.90f)
                 .fillMaxHeight(0.84f)
-                .background(Color(0xF210141C), RoundedCornerShape(14.dp))
+                .background(dialogBg, RoundedCornerShape(14.dp))
                 .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f), RoundedCornerShape(14.dp))
                 .padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -1220,8 +1235,8 @@ private fun DebugLogDialog(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .background(Color(0xFF070A0F), RoundedCornerShape(8.dp))
-                    .border(1.dp, Color(0xFF263238), RoundedCornerShape(8.dp))
+                    .background(boxBg, RoundedCornerShape(8.dp))
+                    .border(1.dp, boxBorder, RoundedCornerShape(8.dp))
                     .padding(8.dp)
                     .verticalScroll(scroll)
             ) {
@@ -1231,7 +1246,7 @@ private fun DebugLogDialog(
                 Text(
                     text = logText,
                     style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
-                    color = Color(0xFFB0BEC5)
+                    color = logTextColor
                 )
             }
         }
@@ -1239,8 +1254,31 @@ private fun DebugLogDialog(
 }
 
 @Composable
+private fun FocusTargetOverlay(
+    focusAssistFlow: StateFlow<FocusAssistState>,
+    nightVision: Boolean
+) {
+    val focus by focusAssistFlow.collectAsState()
+    if (!focus.active) return
+    val markerColor = if (nightVision) Color(0xFFFF5252) else Color(0xFF00E676)
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val cx = focus.centerNormX * size.width
+        val cy = focus.centerNormY * size.height
+        val boxHalf = if (focus.zoomFactor >= 8) 20f else 32f
+        drawRect(
+            color = markerColor,
+            topLeft = Offset(cx - boxHalf, cy - boxHalf),
+            size = Size(boxHalf * 2f, boxHalf * 2f),
+            style = Stroke(width = 2f)
+        )
+        drawLine(markerColor.copy(alpha = 0.7f), Offset(cx - 8f, cy), Offset(cx + 8f, cy), strokeWidth = 1.5f)
+        drawLine(markerColor.copy(alpha = 0.7f), Offset(cx, cy - 8f), Offset(cx, cy + 8f), strokeWidth = 1.5f)
+    }
+}
+
+@Composable
 private fun FocusAssistPipCard(
-    focus: FocusAssistState,
+    focusAssistFlow: StateFlow<FocusAssistState>,
     nightVision: Boolean,
     onToggleZoom: () -> Unit,
     onCycleMode: () -> Unit,
@@ -1248,6 +1286,8 @@ private fun FocusAssistPipCard(
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val focus by focusAssistFlow.collectAsState()
+    if (!focus.active) return
     val fwhmColor = if (nightVision) Color(0xFFFF8A80) else Color(0xFF4FC3F7)
     val sharpColor = if (nightVision) Color(0xFFFF5252) else Color(0xFFFFD54F)
     val crosshairColor = if (nightVision) Color(0xAAFF5252) else Color(0xAA00E676)
@@ -1315,10 +1355,11 @@ private fun FocusAssistPipCard(
             ) {
                 val bmp = focus.cropBitmap
                 val ver = focus.cropVersion
+                val imageBitmap = remember(bmp, ver) { bmp?.asImageBitmap() }
                 Canvas(modifier = Modifier.fillMaxSize()) {
-                    if (bmp != null && ver > 0L) {
+                    if (imageBitmap != null && ver > 0L) {
                         drawImage(
-                            image = bmp.asImageBitmap(),
+                            image = imageBitmap,
                             dstOffset = IntOffset.Zero,
                             dstSize = IntSize(size.width.toInt(), size.height.toInt()),
                             filterQuality = FilterQuality.None
@@ -1380,6 +1421,7 @@ private fun FocusAssistPipCard(
             }
         }
 
+        val dash = remember { PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f) }
         Canvas(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1389,7 +1431,6 @@ private fun FocusAssistPipCard(
         ) {
             val w = size.width
             val h = size.height
-            val dash = PathEffect.dashPathEffect(floatArrayOf(6f, 6f), 0f)
 
             val showSharp = focus.metricMode == FocusMetricMode.AUTO_BOTH || focus.metricMode == FocusMetricMode.LUNAR_EDGE
             val showFwhm = focus.metricMode == FocusMetricMode.AUTO_BOTH || focus.metricMode == FocusMetricMode.STAR_FWHM
@@ -1442,11 +1483,12 @@ private fun FocusAssistPipCard(
 
 @Composable
 private fun LiveHistogramCard(
-    bins: FloatArray,
+    histogramBinsFlow: StateFlow<FloatArray>,
     mtf: MtfStretchParams,
     nightVision: Boolean,
     modifier: Modifier = Modifier
 ) {
+    val bins by histogramBinsFlow.collectAsState()
     val barColor = if (nightVision) Color(0xFFFF5252) else Color(0xFF4FC3F7)
     val midColor = if (nightVision) Color(0xFFFF8A80) else Color(0xFFFFD54F)
     val clipColor = Color(0xFFFF5252)

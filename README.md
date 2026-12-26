@@ -1,4 +1,4 @@
-# AstroEyepiece Android (v1.2.5)
+# AstroEyepiece Android (v1.2.7)
 
 面向标准免驱 UVC 天文电子目镜的原生 Android 观测与采集工程，参考 Windows SharpCap 核心工作流实现。
 

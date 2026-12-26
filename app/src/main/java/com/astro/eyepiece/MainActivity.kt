@@ -112,6 +112,8 @@ class MainActivity : ComponentActivity() {
             val debugLogs by AstroDebugLogger.lines.collectAsState()
             EyepieceViewerScreen(
                 state = uiState,
+                histogramBinsFlow = controller.histogramBins,
+                focusAssistFlow = controller.focusAssist,
                 statusBanner = banner,
                 voiceShutterEnabled = voiceEnabled,
                 shutterFlashTick = flashTick,
@@ -164,6 +166,8 @@ class MainActivity : ComponentActivity() {
                 onToggleLiveStack = controller::toggleLiveStacking,
                 onAutoStretch = controller::triggerAutoStretch,
                 onUpdateMtf = controller::updateMtf,
+                onSetStretchEnabled = controller::setStretchEnabled,
+                onResetMtfStretch = controller::resetMtfStretch,
                 onCaptureDark = { controller.startDarkCapture(10) },
                 onCaptureFlat = { controller.startFlatCapture(10) },
                 onClearCalibration = controller::clearCalibration,
@@ -236,13 +240,8 @@ class MainActivity : ComponentActivity() {
         }
         val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: return null
         return try {
-            val out = contentResolver.openOutputStream(uri)
-                ?: throw IllegalStateException("openOutputStream returned null")
-            val compressed = out.use { stream ->
-                bitmap.compress(Bitmap.CompressFormat.PNG, 100, stream)
-            }
-            if (!compressed) {
-                throw IllegalStateException("Bitmap.compress returned false")
+            contentResolver.openOutputStream(uri)?.use { out ->
+                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 values.clear()

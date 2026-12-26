@@ -24,7 +24,7 @@ target_compile_options(astro_isp PRIVATE
     -Wall
     -Wextra
     -fvisibility=hidden
-    $<$<CONFIG:Release>:-O3 -ffast-math -fno-rtti>
+    $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-O3 -ffast-math -fno-rtti>
     $<$<CONFIG:Debug>:-O1 -g>
 )
 

@@ -28,8 +28,8 @@ android {
         applicationId = "com.awang.astroeyepiece"
         minSdk = 26
         targetSdk = 36
-        versionCode = 18
-        versionName = "1.2.5"
+        versionCode = 20
+        versionName = "1.2.7"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -44,6 +44,12 @@ android {
                 )
             }
         }
+    }
+
+    lint {
+        disable += "ChromeOsAbiSupport"
+        // compose-bom 2024.06.00 ships an older kotlinx-metadata-jvm (max 2.0.0) that crashes on Kotlin 2.2 metadata
+        disable += "StateFlowValueCalledInComposition"
     }
 
     signingConfigs {
@@ -110,6 +116,6 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.9.0")
     implementation("androidx.core:core-ktx:1.13.1")
 
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.2")
 }

@@ -91,11 +91,9 @@ data class EyepieceUiState(
     val contrastPercent: Float = 50f,
     val sharpnessPercent: Float = 50f,
     val autoWhiteBalance: Boolean = true,
-    // Live 256-bin histogram overlay
+    // Live 256-bin histogram overlay (bins exposed via separate StateFlow to avoid full-tree recomposition)
     val showHistogram: Boolean = true,
-    val histogramBins: FloatArray = FloatArray(256),
-    // Tap-to-focus 4x/8x PiP magnifier + real-time FWHM & lunar edge sharpness curve
-    val focusAssist: FocusAssistState = FocusAssistState(),
+    val focusAssistActive: Boolean = false,
     // Live Stacking & Calibration
     val liveStacking: Boolean = false,
     val stackStats: StackStats = StackStats(),
@@ -132,14 +130,30 @@ class UvcEyepieceController(
     private val ispExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "AstroIspWorker").apply { priority = Thread.NORM_PRIORITY }
     }
-    private val serCloseExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "AstroSerCloser").apply { priority = Thread.NORM_PRIORITY }
-    }
     private val ispBusy = AtomicBoolean(false)
+    private var ispFrameScratch = ByteArray(0)
+
+    private fun submitIspTask(onRejected: (() -> Unit)? = null, task: () -> Unit) {
+        if (closed || ispExecutor.isShutdown) {
+            onRejected?.invoke()
+            return
+        }
+        try {
+            ispExecutor.execute(task)
+        } catch (_: RejectedExecutionException) {
+            onRejected?.invoke()
+        }
+    }
     private val calTargetFrames = AtomicInteger(10)
 
     private val _uiState = MutableStateFlow(EyepieceUiState())
     val uiState: StateFlow<EyepieceUiState> = _uiState.asStateFlow()
+
+    private val _histogramBins = MutableStateFlow(FloatArray(256))
+    val histogramBins: StateFlow<FloatArray> = _histogramBins.asStateFlow()
+
+    private val _focusAssist = MutableStateFlow(FocusAssistState())
+    val focusAssist: StateFlow<FocusAssistState> = _focusAssist.asStateFlow()
 
     private var cameraClient: MultiCameraClient? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -178,7 +192,6 @@ class UvcEyepieceController(
     @Volatile private var serStartTsMs = 0L
     private val mp4AutoStopPending = AtomicBoolean(false)
     private val serAutoStopPending = AtomicBoolean(false)
-    private val serStopping = AtomicBoolean(false)
 
     init {
         // Start clean with camera native Auto Exposure & no forced stretch (matching USB Camera defaults).
@@ -489,9 +502,14 @@ class UvcEyepieceController(
                         } else if ((!useYuyv || reqWidth != 640 || reqHeight != 480) && fallbackAttempt == 0) {
                             onStatusMessage("当前格式/分辨率不受支持，正在以 640×480 YUYV 重连...")
                             _uiState.update { it.copy(frameWidth = 640, frameHeight = 480, useYuyvFormat = true) }
-                            mainHandler.postDelayed({
-                                cameraClient?.requestPermission(device)
-                            }, 400L)
+                            val fallbackRetry = Runnable {
+                                pendingRetryRunnable = null
+                                if (!closed && !userDisconnected) {
+                                    cameraClient?.requestPermission(device)
+                                }
+                            }
+                            pendingRetryRunnable = fallbackRetry
+                            mainHandler.postDelayed(fallbackRetry, 400L)
                         } else if (isNative99) {
                             onStatusMessage("UVC 硬件会话未释放(-99)，请重新插拔 USB 电子目镜")
                         } else {
@@ -521,7 +539,7 @@ class UvcEyepieceController(
             val waitMs = 400L - sinceClose
             AstroDebugLogger.i("UVC", "Waiting ${waitMs}ms for previous nativeRelease before openCamera")
             mainHandler.postDelayed({
-                if (activeCamera === cam && !userDisconnected) {
+                if (!closed && activeCamera === cam && !userDisconnected) {
                     cam.openCamera(null, request)
                 }
             }, waitMs)
@@ -536,9 +554,6 @@ class UvcEyepieceController(
         noFrameWatchdog = null
         if (_uiState.value.isRecordingMp4) stopMp4Recording(autoStopped = false)
         if (_uiState.value.isRecordingSer) stopSerRecording(autoStopped = false)
-        if (_uiState.value.calibrationMode != CalibrationCaptureMode.NONE) {
-            ispBridge.clearCalibrationStaging()
-        }
         val closing = activeCamera
         activeCamera = null
         closing?.let { cam ->
@@ -555,7 +570,6 @@ class UvcEyepieceController(
                 cameraStreaming = false,
                 liveFps = 0f,
                 calibrationMode = CalibrationCaptureMode.NONE,
-                calibrationProgress = 0,
                 deviceName = "等待接入 UVC 电子目镜"
             )
         }
@@ -570,15 +584,13 @@ class UvcEyepieceController(
         }
         if (s.isRecordingMp4) stopMp4Recording(autoStopped = false)
         if (s.isRecordingSer) stopSerRecording(autoStopped = false)
+        if (s.calibrationMode != CalibrationCaptureMode.NONE) {
+            _uiState.update { it.copy(calibrationMode = CalibrationCaptureMode.NONE, calibrationProgress = 0) }
+        }
         if (s.liveStacking) {
             ispBridge.resetStack()
-            updateDisplay { it.copy(inputMode = 2) }
-            _uiState.update { it.copy(liveStacking = false, stackStats = StackStats()) }
-            onStatusMessage("切换分辨率已自动退出实时叠加")
-        }
-        if (s.calibrationMode != CalibrationCaptureMode.NONE) {
-            ispBridge.clearCalibrationStaging()
-            _uiState.update { it.copy(calibrationMode = CalibrationCaptureMode.NONE, calibrationProgress = 0) }
+            renderer.clearStackFrame()
+            _uiState.update { it.copy(stackStats = StackStats()) }
         }
         AstroDebugLogger.i("UVC", "selectResolution: ${width}x${height} (cur=${s.frameWidth}x${s.frameHeight}, streaming=${s.cameraStreaming})")
         autoResolutionApplied = true
@@ -620,15 +632,13 @@ class UvcEyepieceController(
         }
         if (s.isRecordingMp4) stopMp4Recording(autoStopped = false)
         if (s.isRecordingSer) stopSerRecording(autoStopped = false)
+        if (s.calibrationMode != CalibrationCaptureMode.NONE) {
+            _uiState.update { it.copy(calibrationMode = CalibrationCaptureMode.NONE, calibrationProgress = 0) }
+        }
         if (s.liveStacking) {
             ispBridge.resetStack()
-            updateDisplay { it.copy(inputMode = 2) }
-            _uiState.update { it.copy(liveStacking = false, stackStats = StackStats()) }
-            onStatusMessage("切换格式已自动退出实时叠加")
-        }
-        if (s.calibrationMode != CalibrationCaptureMode.NONE) {
-            ispBridge.clearCalibrationStaging()
-            _uiState.update { it.copy(calibrationMode = CalibrationCaptureMode.NONE, calibrationProgress = 0) }
+            renderer.clearStackFrame()
+            _uiState.update { it.copy(stackStats = StackStats()) }
         }
         _uiState.update { it.copy(useYuyvFormat = useYuyv) }
         val dev = activeDevice
@@ -686,8 +696,8 @@ class UvcEyepieceController(
             }
         }
 
-        // 1. Live GPU preview
-        if (!state.liveStacking) {
+        // 1. Live GPU preview (also shown while Live Stacking waits for its first aligned frame)
+        if (!state.liveStacking || state.stackStats.framesAccepted == 0) {
             renderer.submitLiveNv21Frame(nv21, width, height)
             onRequestRender()
         }
@@ -708,14 +718,14 @@ class UvcEyepieceController(
         }
 
         // 2b. Non-blocking SER v3 lossless recording + auto-stop limit check
-        if (state.isRecordingSer && !serAutoStopPending.get()) {
+        if (state.isRecordingSer) {
             serBridge.enqueueNv21AsRgb8(nv21, width * height * 3 / 2)
             val stats = serBridge.getStats()
             val serSec = if (serStartTsMs > 0L) ((now - serStartTsMs) / 1000f).coerceAtLeast(0f) else 0f
             if (shouldRefreshRecUi) {
                 _uiState.update { it.copy(serStats = stats, serElapsedSec = serSec) }
             }
-            val hitFrameLimit = (state.recordingLimitMode == RecordingLimitMode.FRAMES && stats.framesEnqueued >= state.frameLimit)
+            val hitFrameLimit = (state.recordingLimitMode == RecordingLimitMode.FRAMES && stats.framesWritten >= state.frameLimit)
             val hitTimeLimit = (state.recordingLimitMode == RecordingLimitMode.SECONDS && serSec >= state.durationSecLimit)
             if ((hitFrameLimit || hitTimeLimit) && serAutoStopPending.compareAndSet(false, true)) {
                 mainHandler.post { stopSerRecording(autoStopped = true) }
@@ -725,17 +735,18 @@ class UvcEyepieceController(
             lastRecStatsUiTsMs = now
         }
 
-        // 3. Throttled ~10 Hz 256-bin live histogram (live mode)
-        if (state.showHistogram && !state.liveStacking && now - lastHistTsMs >= 100L) {
+        // 3. Throttled ~10 Hz 256-bin live histogram (live mode, or while waiting for first stacked frame)
+        val livePreviewActive = !state.liveStacking || state.stackStats.framesAccepted == 0
+        if (state.showHistogram && livePreviewActive && now - lastHistTsMs >= 100L) {
             lastHistTsMs = now
             ispBridge.computeHistogramNv21(nv21, width, height)?.let { bins ->
-                _uiState.update { it.copy(histogramBins = bins) }
+                _histogramBins.value = bins
             }
         }
 
-        // 4. Throttled ~15 Hz 4x/8x Focus Assist PiP + FWHM & Lunar Edge Sharpness (live mode)
-        val focus = state.focusAssist
-        if (focus.active && !state.liveStacking && now - lastFocusTsMs >= 66L) {
+        // 4. Throttled ~15 Hz 4x/8x Focus Assist PiP + FWHM & Lunar Edge Sharpness (live mode or pre-first-stack)
+        val focus = _focusAssist.value
+        if (focus.active && livePreviewActive && now - lastFocusTsMs >= 66L) {
             lastFocusTsMs = now
             val roiSize = if (focus.zoomFactor >= 8) 32 else 64
             ispBridge.analyzeFocusRoiNv21(
@@ -753,52 +764,53 @@ class UvcEyepieceController(
 
         // 5. Background ISP worker: Dark/Flat calibration or Live Stacking
         val needWorker = (state.calibrationMode != CalibrationCaptureMode.NONE) || state.liveStacking
-        if (needWorker && !closed && ispBusy.compareAndSet(false, true)) {
-            val frameCopy = nv21.copyOf(width * height * 3 / 2)
+        val expectedBytes = width * height * 3 / 2
+        if (needWorker && !closed && nv21.size >= expectedBytes && ispBusy.compareAndSet(false, true)) {
+            if (ispFrameScratch.size != expectedBytes) {
+                ispFrameScratch = ByteArray(expectedBytes)
+            }
+            System.arraycopy(nv21, 0, ispFrameScratch, 0, expectedBytes)
+            val frameBuf = ispFrameScratch
             val calMode = state.calibrationMode
-            try {
-                ispExecutor.execute {
-                    try {
-                        when (calMode) {
-                            CalibrationCaptureMode.DARK -> handleDarkCapture(frameCopy, width, height)
-                            CalibrationCaptureMode.FLAT -> handleFlatCapture(frameCopy, width, height)
-                            CalibrationCaptureMode.NONE -> {
-                                val (accepted, stats) = ispBridge.processFrameNv21(frameCopy, width, height)
-                                val curState = _uiState.value
-                                val bins = if (accepted && curState.showHistogram) {
-                                    ispBridge.computeHistogramStack()
-                                } else null
-                                val focusRes = if (accepted && curState.focusAssist.active) {
-                                    val f = curState.focusAssist
-                                    val roiSize = if (f.zoomFactor >= 8) 32 else 64
-                                    ispBridge.analyzeFocusRoiStack(
-                                        centerX = f.sensorX,
-                                        centerY = f.sensorY,
-                                        roiSize = roiSize,
-                                        nightVision = curState.display.nightVisionMode
-                                    )
-                                } else null
-                                _uiState.update { cur ->
-                                    cur.copy(
-                                        stackStats = stats,
-                                        histogramBins = bins ?: cur.histogramBins
-                                    )
-                                }
-                                if (focusRes != null) {
-                                    applyFocusResult(focusRes)
-                                }
-                                if (accepted) {
-                                    renderer.notifyStackUpdated()
-                                    onRequestRender()
-                                }
+            submitIspTask(onRejected = { ispBusy.set(false) }) {
+                try {
+                    when (calMode) {
+                        CalibrationCaptureMode.DARK -> handleDarkCapture(frameBuf, width, height)
+                        CalibrationCaptureMode.FLAT -> handleFlatCapture(frameBuf, width, height)
+                        CalibrationCaptureMode.NONE -> {
+                            val (accepted, stats) = ispBridge.processFrameNv21(frameBuf, width, height)
+                            val curState = _uiState.value
+                            val bins = if (accepted && curState.showHistogram) {
+                                ispBridge.computeHistogramStack()
+                            } else null
+                            val curFocus = _focusAssist.value
+                            val focusRes = if (accepted && curFocus.active) {
+                                val roiSize = if (curFocus.zoomFactor >= 8) 32 else 64
+                                ispBridge.analyzeFocusRoiStack(
+                                    centerX = curFocus.sensorX,
+                                    centerY = curFocus.sensorY,
+                                    roiSize = roiSize,
+                                    nightVision = curState.display.nightVisionMode
+                                )
+                            } else null
+                            if (bins != null) {
+                                _histogramBins.value = bins
+                            }
+                            _uiState.update { cur ->
+                                cur.copy(stackStats = stats)
+                            }
+                            if (focusRes != null) {
+                                applyFocusResult(focusRes)
+                            }
+                            if (accepted) {
+                                renderer.notifyStackUpdated()
+                                onRequestRender()
                             }
                         }
-                    } finally {
-                        ispBusy.set(false)
                     }
+                } finally {
+                    ispBusy.set(false)
                 }
-            } catch (_: RejectedExecutionException) {
-                ispBusy.set(false)
             }
         }
     }
@@ -867,8 +879,9 @@ class UvcEyepieceController(
     }
 
     fun resetActivePresetToDefault() {
-        val scene = _uiState.value.activeScene
-        val cfg = presetStore.resetPreset(scene)
+        val s = _uiState.value
+        val scene = s.activeScene
+        val cfg = presetStore.resetPreset(scene).copy(useYuyvFormat = s.useYuyvFormat)
         applyPresetConfigToStateOnly(cfg)
         activeCamera?.let { pushCurrentHardwareParamsToCamera(it) }
         onRequestRender()
@@ -938,8 +951,7 @@ class UvcEyepieceController(
     // ==================== Tap-to-Focus 4x/8x PiP & Sharpness Curve ====================
 
     private fun applyFocusResult(res: FocusRoiResult) {
-        _uiState.update { cur ->
-            val f = cur.focusAssist
+        _focusAssist.update { f ->
             val nextFwhmHist = (f.fwhmHistory + res.fwhmPx).takeLast(FOCUS_HISTORY_LIMIT)
             val nextSharpHist = (f.sharpnessHistory + res.edgeSharpness).takeLast(FOCUS_HISTORY_LIMIT)
             val nextBestFwhm = when {
@@ -948,18 +960,16 @@ class UvcEyepieceController(
                 else -> minOf(f.bestFwhmPx, res.fwhmPx)
             }
             val nextBestSharp = maxOf(f.bestEdgeSharpness, res.edgeSharpness)
-            cur.copy(
-                focusAssist = f.copy(
-                    fwhmPx = res.fwhmPx,
-                    bestFwhmPx = nextBestFwhm,
-                    edgeSharpness = res.edgeSharpness,
-                    bestEdgeSharpness = nextBestSharp,
-                    peakLuma = res.peakLuma,
-                    fwhmHistory = nextFwhmHist,
-                    sharpnessHistory = nextSharpHist,
-                    cropBitmap = res.bitmap,
-                    cropVersion = f.cropVersion + 1L
-                )
+            f.copy(
+                fwhmPx = res.fwhmPx,
+                bestFwhmPx = nextBestFwhm,
+                edgeSharpness = res.edgeSharpness,
+                bestEdgeSharpness = nextBestSharp,
+                peakLuma = res.peakLuma,
+                fwhmHistory = nextFwhmHist,
+                sharpnessHistory = nextSharpHist,
+                cropBitmap = res.bitmap,
+                cropVersion = f.cropVersion + 1L
             )
         }
     }
@@ -972,28 +982,28 @@ class UvcEyepieceController(
         val sy = (v.coerceIn(0f, 1f) * (s.frameHeight - 1)).toInt()
         lastFocusTsMs = 0L
 
-        _uiState.update { cur ->
-            cur.copy(
-                focusAssist = cur.focusAssist.copy(
-                    active = true,
-                    centerNormX = screenNormX.coerceIn(0.02f, 0.98f),
-                    centerNormY = screenNormY.coerceIn(0.02f, 0.98f),
-                    sensorX = sx,
-                    sensorY = sy,
-                    fwhmPx = 0f,
-                    bestFwhmPx = 0f,
-                    edgeSharpness = 0f,
-                    bestEdgeSharpness = 0f,
-                    fwhmHistory = emptyList(),
-                    sharpnessHistory = emptyList()
-                )
+        _focusAssist.update { f ->
+            f.copy(
+                active = true,
+                centerNormX = screenNormX.coerceIn(0.02f, 0.98f),
+                centerNormY = screenNormY.coerceIn(0.02f, 0.98f),
+                sensorX = sx,
+                sensorY = sy,
+                fwhmPx = 0f,
+                bestFwhmPx = 0f,
+                edgeSharpness = 0f,
+                bestEdgeSharpness = 0f,
+                fwhmHistory = emptyList(),
+                sharpnessHistory = emptyList()
             )
+        }
+        if (!s.focusAssistActive) {
+            _uiState.update { it.copy(focusAssistActive = true) }
         }
     }
 
     fun toggleFocusAssist() {
-        val cur = _uiState.value.focusAssist
-        if (cur.active) {
+        if (_focusAssist.value.active) {
             closeFocusAssist()
         } else {
             onTapFocusPoint(0.5f, 0.5f)
@@ -1003,40 +1013,37 @@ class UvcEyepieceController(
 
     fun toggleFocusZoom() {
         lastFocusTsMs = 0L
-        _uiState.update { cur ->
-            val nextZoom = if (cur.focusAssist.zoomFactor >= 8) 4 else 8
-            cur.copy(focusAssist = cur.focusAssist.copy(zoomFactor = nextZoom))
+        _focusAssist.update { f ->
+            val nextZoom = if (f.zoomFactor >= 8) 4 else 8
+            f.copy(zoomFactor = nextZoom)
         }
     }
 
     fun cycleFocusMetricMode() {
-        _uiState.update { cur ->
-            val next = when (cur.focusAssist.metricMode) {
+        _focusAssist.update { f ->
+            val next = when (f.metricMode) {
                 FocusMetricMode.AUTO_BOTH -> FocusMetricMode.STAR_FWHM
                 FocusMetricMode.STAR_FWHM -> FocusMetricMode.LUNAR_EDGE
                 FocusMetricMode.LUNAR_EDGE -> FocusMetricMode.AUTO_BOTH
             }
-            cur.copy(focusAssist = cur.focusAssist.copy(metricMode = next))
+            f.copy(metricMode = next)
         }
     }
 
     fun resetFocusPeak() {
-        _uiState.update { cur ->
-            cur.copy(
-                focusAssist = cur.focusAssist.copy(
-                    bestFwhmPx = 0f,
-                    bestEdgeSharpness = 0f,
-                    fwhmHistory = emptyList(),
-                    sharpnessHistory = emptyList()
-                )
+        _focusAssist.update { f ->
+            f.copy(
+                bestFwhmPx = 0f,
+                bestEdgeSharpness = 0f,
+                fwhmHistory = emptyList(),
+                sharpnessHistory = emptyList()
             )
         }
     }
 
     fun closeFocusAssist() {
-        _uiState.update { cur ->
-            cur.copy(focusAssist = cur.focusAssist.copy(active = false))
-        }
+        _focusAssist.update { it.copy(active = false) }
+        _uiState.update { it.copy(focusAssistActive = false) }
     }
 
     private fun screenNormToSensorUv(normX: Float, normY: Float, d: RenderDisplayState): Pair<Float, Float> {
@@ -1351,7 +1358,7 @@ class UvcEyepieceController(
 
     fun startDarkCapture(frameCount: Int = 10) {
         calTargetFrames.set(frameCount)
-        ispBridge.clearCalibrationStaging()
+        ispBridge.clearCalibrationStaging(clearDark = true)
         _uiState.update {
             it.copy(
                 calibrationMode = CalibrationCaptureMode.DARK,
@@ -1364,7 +1371,7 @@ class UvcEyepieceController(
 
     fun startFlatCapture(frameCount: Int = 10) {
         calTargetFrames.set(frameCount)
-        ispBridge.clearCalibrationStaging()
+        ispBridge.clearCalibrationStaging(clearFlat = true)
         _uiState.update {
             it.copy(
                 calibrationMode = CalibrationCaptureMode.FLAT,
@@ -1376,45 +1383,48 @@ class UvcEyepieceController(
     }
 
     fun clearCalibration() {
-        if (closed) return
-        try {
-            ispExecutor.execute {
-                ispBridge.clearCalibration()
-                _uiState.update { it.copy(hasMasterDark = false, hasMasterFlat = false) }
-                onStatusMessage("已清除暗场/平场校准")
-            }
-        } catch (_: RejectedExecutionException) {
-            // Shutting down
+        submitIspTask {
+            ispBridge.clearCalibration()
+            _uiState.update { it.copy(hasMasterDark = false, hasMasterFlat = false) }
+            onStatusMessage("已清除暗场/平场校准")
         }
     }
 
     fun toggleLiveStacking() {
         val enable = !_uiState.value.liveStacking
-        if (enable) ispBridge.resetStack()
+        if (enable) {
+            ispBridge.resetStack()
+            renderer.clearStackFrame()
+        }
         updateDisplay { it.copy(inputMode = if (enable) 1 else 2) }
         _uiState.update { it.copy(liveStacking = enable, stackStats = StackStats()) }
         onRequestRender()
     }
 
     fun triggerAutoStretch() {
-        if (closed) return
-        try {
-            ispExecutor.execute {
-                val mtf = ispBridge.computeAutoStretch(targetBackground = 0.20f, shadowSigma = 2.8f)
-                if (mtf != null) {
-                    updateDisplay { it.copy(stretchEnabled = true, mtf = mtf) }
-                    onRequestRender()
-                } else {
-                    onStatusMessage("请先开启实时叠加采集至少 1 帧后再自动拉伸")
-                }
+        submitIspTask {
+            val mtf = ispBridge.computeAutoStretch(targetBackground = 0.20f, shadowSigma = 2.8f)
+            if (mtf != null) {
+                updateDisplay { it.copy(stretchEnabled = true, mtf = mtf) }
+                onRequestRender()
+            } else {
+                onStatusMessage("请先开启实时叠加采集至少 1 帧后再自动拉伸")
             }
-        } catch (_: RejectedExecutionException) {
-            // Shutting down
         }
     }
 
     fun updateMtf(mtf: MtfStretchParams) {
         updateDisplay { it.copy(stretchEnabled = true, mtf = mtf) }
+        onRequestRender()
+    }
+
+    fun setStretchEnabled(enabled: Boolean) {
+        updateDisplay { it.copy(stretchEnabled = enabled) }
+        onRequestRender()
+    }
+
+    fun resetMtfStretch() {
+        updateDisplay { it.copy(stretchEnabled = false, mtf = MtfStretchParams()) }
         onRequestRender()
     }
 
@@ -1429,11 +1439,6 @@ class UvcEyepieceController(
     }
 
     fun startSerRecording(pfd: ParcelFileDescriptor): Boolean {
-        if (serStopping.get()) {
-            runCatching { pfd.close() }
-            onStatusMessage("上一条 SER 录像正在写入收尾，请稍候")
-            return false
-        }
         val s = _uiState.value
         val cfg = SerRecordingConfig(width = s.frameWidth, height = s.frameHeight)
         val ok = serBridge.startWithFileDescriptor(pfd, cfg)
@@ -1454,37 +1459,15 @@ class UvcEyepieceController(
     fun stopSerRecording(autoStopped: Boolean = false) {
         serAutoStopPending.set(false)
         if (!_uiState.value.isRecordingSer && activePfd == null) return
-        val pfdToClose = activePfd
+        serBridge.stop()
+        activePfd?.close()
         activePfd = null
         serStartTsMs = 0L
-        _uiState.update { it.copy(isRecordingSer = false, serElapsedSec = 0f) }
-
-        val finalizeTask = Runnable {
-            try {
-                serBridge.stop()
-                runCatching { pfdToClose?.close() }
-                val stats = serBridge.getStats()
-                _uiState.update { it.copy(serStats = stats) }
-                val tag = if (autoStopped) "已达上限自动停止 SER" else "SER 录像已保存"
-                if (stats.framesWritten > 0) {
-                    onStatusMessage("$tag: ${stats.framesWritten} 帧")
-                }
-            } finally {
-                serStopping.set(false)
-            }
-        }
-
-        if (serStopping.compareAndSet(false, true)) {
-            if (closed) {
-                finalizeTask.run()
-            } else {
-                onStatusMessage("正在保存 SER 文件...")
-                try {
-                    serCloseExecutor.execute(finalizeTask)
-                } catch (_: RejectedExecutionException) {
-                    finalizeTask.run()
-                }
-            }
+        val stats = serBridge.getStats()
+        _uiState.update { it.copy(isRecordingSer = false, serStats = stats, serElapsedSec = 0f) }
+        val tag = if (autoStopped) "已达上限自动停止 SER" else "SER 录像已保存"
+        if (stats.framesWritten > 0) {
+            onStatusMessage("$tag: ${stats.framesWritten} 帧")
         }
     }
 
@@ -1502,8 +1485,6 @@ class UvcEyepieceController(
         closeActiveCamera(closeCtrlBlock = true)
         mp4Recorder.close()
         resetCameraClient()
-        serCloseExecutor.shutdown()
-        runCatching { serCloseExecutor.awaitTermination(5000L, TimeUnit.MILLISECONDS) }
         ispExecutor.shutdownNow()
         runCatching { ispExecutor.awaitTermination(800L, TimeUnit.MILLISECONDS) }
     }
