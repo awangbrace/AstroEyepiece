@@ -323,8 +323,15 @@ class AstroGlRenderer(
         GLES30.glAttachShader(prog, vs)
         GLES30.glAttachShader(prog, fs)
         GLES30.glLinkProgram(prog)
+        val linkStatus = IntArray(1)
+        GLES30.glGetProgramiv(prog, GLES30.GL_LINK_STATUS, linkStatus, 0)
         GLES30.glDeleteShader(vs)
         GLES30.glDeleteShader(fs)
+        if (linkStatus[0] == 0) {
+            val log = GLES30.glGetProgramInfoLog(prog)
+            GLES30.glDeleteProgram(prog)
+            error("GLSL link error: $log")
+        }
         return prog
     }
 

@@ -155,6 +155,7 @@ Java_com_astro_eyepiece_recorder_SerRecorderBridge_nativeEnqueueNv21AsRgb8(
     if (!writer || !nv21Array || byteSize <= 0) return JNI_FALSE;
     if (env->GetArrayLength(nv21Array) < byteSize) return JNI_FALSE;
     auto* ptr = reinterpret_cast<uint8_t*>(env->GetByteArrayElements(nv21Array, nullptr));
+    if (!ptr) return JNI_FALSE;
     const bool ok = writer->enqueueNv21AsRgb8(ptr, static_cast<size_t>(byteSize));
     env->ReleaseByteArrayElements(nv21Array, reinterpret_cast<jbyte*>(ptr), JNI_ABORT);
     return ok ? JNI_TRUE : JNI_FALSE;

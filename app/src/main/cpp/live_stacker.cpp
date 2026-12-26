@@ -290,8 +290,8 @@ std::vector<StarPoint> LiveStacker::detectStars(const std::vector<float>& luma,
                     float val = luma[static_cast<size_t>(y + dy) * width + (x + dx)] - bgMedian;
                     if (val <= bgSigma) continue;
                     sumW += val;
-                    sumX += val * (x + dx);
-                    sumY += val * (y + dy);
+                    sumX += static_cast<double>(val) * static_cast<double>(x + dx);
+                    sumY += static_cast<double>(val) * static_cast<double>(y + dy);
                 }
             }
             if (sumW <= 0.0) continue;
@@ -330,18 +330,38 @@ std::vector<StarPoint> LiveStacker::detectStars(const std::vector<float>& luma,
         return a.flux > b.flux;
     });
 
-    if (candidates.empty()) {
+    // Non-maximum suppression: merge duplicate detections from saturated flat-top stars
+    std::vector<StarPoint> stars;
+    stars.reserve(candidates.size());
+    for (const auto& cand : candidates) {
+        bool duplicate = false;
+        const float minSep = std::max(6.0f, cand.fwhm * 1.5f);
+        const float minSep2 = minSep * minSep;
+        for (const auto& kept : stars) {
+            const float dx = cand.x - kept.x;
+            const float dy = cand.y - kept.y;
+            if (dx * dx + dy * dy < minSep2) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) {
+            stars.push_back(cand);
+        }
+    }
+
+    if (stars.empty()) {
         outMedianFwhm = 99.0f;
     } else {
-        int evalCount = std::min(static_cast<int>(candidates.size()), 20);
+        int evalCount = std::min(static_cast<int>(stars.size()), 20);
         std::vector<float> fwhms;
         fwhms.reserve(evalCount);
-        for (int i = 0; i < evalCount; ++i) fwhms.push_back(candidates[i].fwhm);
+        for (int i = 0; i < evalCount; ++i) fwhms.push_back(stars[i].fwhm);
         auto mid = fwhms.begin() + fwhms.size() / 2;
         std::nth_element(fwhms.begin(), mid, fwhms.end());
         outMedianFwhm = *mid;
     }
-    return candidates;
+    return stars;
 }
 
 RigidTransform2D LiveStacker::estimateRigidTransform(const std::vector<StarPoint>& refStars,

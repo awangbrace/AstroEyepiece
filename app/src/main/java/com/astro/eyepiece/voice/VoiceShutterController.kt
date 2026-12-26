@@ -56,8 +56,9 @@ class VoiceShutterController(
     private var lastTriggerElapsedMs = 0L
     private var consecutiveNetworkErrors = 0
 
-    // Direct AudioRecord fallback state
-    private val acousticRunning = AtomicBoolean(false)
+    // Direct AudioRecord fallback state (per-thread token avoids stale finally clearing new thread)
+    @Volatile
+    private var acousticRunToken: AtomicBoolean? = null
     private var acousticThread: Thread? = null
 
     private val _isEnabled = MutableStateFlow(false)
@@ -278,9 +279,10 @@ class VoiceShutterController(
 
     @SuppressLint("MissingPermission")
     private fun startAcousticThread() {
-        if (acousticRunning.get()) return
+        if (acousticRunToken?.get() == true) return
         if (!hasRecordAudioPermission()) return
-        acousticRunning.set(true)
+        val myToken = AtomicBoolean(true)
+        acousticRunToken = myToken
         val worker = Thread({
             val sampleRate = 16000
             val channelConfig = AudioFormat.CHANNEL_IN_MONO
@@ -321,7 +323,7 @@ class VoiceShutterController(
                 val startElapsed = SystemClock.elapsedRealtime()
                 var loudStreak = 0
 
-                while (acousticRunning.get()) {
+                while (myToken.get()) {
                     val read = audioRecord.read(pcm, 0, pcm.size)
                     if (read <= 0) continue
 
@@ -348,7 +350,7 @@ class VoiceShutterController(
                                 lastTriggerElapsedMs = now
                                 loudStreak = 0
                                 mainHandler.post {
-                                    if (enabled && !paused) {
+                                    if (myToken.get() && enabled && !paused) {
                                         onTriggerPhoto()
                                     }
                                 }
@@ -359,15 +361,19 @@ class VoiceShutterController(
                     }
                 }
             } catch (_: SecurityException) {
-                mainHandler.post {
-                    stopInternal(notify = false)
-                    onStatusMessage("麦克风录音权限被系统拦截，请在应用权限中设为「始终/使用中允许」")
+                if (myToken.get()) {
+                    mainHandler.post {
+                        stopInternal(notify = false)
+                        onStatusMessage("麦克风录音权限被系统拦截，请在应用权限中设为「始终/使用中允许」")
+                    }
                 }
             } catch (_: Exception) {
-                mainHandler.post {
-                    if (enabled) {
-                        stopInternal(notify = false)
-                        onStatusMessage("本地声控快门异常中断，请重试")
+                if (myToken.get()) {
+                    mainHandler.post {
+                        if (enabled) {
+                            stopInternal(notify = false)
+                            onStatusMessage("本地声控快门异常中断，请重试")
+                        }
                     }
                 }
             } finally {
@@ -375,7 +381,10 @@ class VoiceShutterController(
                     audioRecord?.stop()
                     audioRecord?.release()
                 }
-                acousticRunning.set(false)
+                myToken.set(false)
+                if (acousticRunToken === myToken) {
+                    acousticRunToken = null
+                }
             }
         }, "AstroAcousticShutter")
         acousticThread = worker
@@ -383,7 +392,8 @@ class VoiceShutterController(
     }
 
     private fun stopAcousticThread() {
-        acousticRunning.set(false)
+        acousticRunToken?.set(false)
+        acousticRunToken = null
         val worker = acousticThread
         acousticThread = null
         if (worker != null) {

@@ -16,6 +16,10 @@ target_include_directories(astro_isp PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
 )
 
+target_compile_definitions(astro_isp PRIVATE
+    _FILE_OFFSET_BITS=64
+)
+
 target_compile_options(astro_isp PRIVATE
     -Wall
     -Wextra

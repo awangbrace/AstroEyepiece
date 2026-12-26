@@ -113,6 +113,12 @@ class AstroIspBridge : Closeable {
         }
     }
 
+    fun clearCalibrationStaging() {
+        withNativeHandle(Unit) { h ->
+            nativeClearCalibrationStaging(h)
+        }
+    }
+
     fun clearCalibration() {
         withNativeHandle(Unit) { h ->
             nativeClearCalibration(h)
@@ -348,6 +354,7 @@ class AstroIspBridge : Closeable {
     private external fun nativeFinalizeMasterDark(handle: Long): Boolean
     private external fun nativeAddFlatFrameYuyv(handle: Long, yuyvBuffer: ByteBuffer, width: Int, height: Int): Int
     private external fun nativeFinalizeMasterFlat(handle: Long): Boolean
+    private external fun nativeClearCalibrationStaging(handle: Long)
     private external fun nativeClearCalibration(handle: Long)
     private external fun nativeProcessFrameYuyv(
         handle: Long, yuyvBuffer: ByteBuffer, width: Int, height: Int, outStats: FloatArray

@@ -735,7 +735,6 @@ fun EyepieceViewerScreen(
                                 }
                             }
                             2 -> {
-                                Text("视频格式", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface)
                                 Text("USB 设备连接", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface)
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -763,6 +762,7 @@ fun EyepieceViewerScreen(
                                     }
                                 }
 
+                                Text("视频格式", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface)
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
